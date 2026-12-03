@@ -1,9 +1,90 @@
+[CmdletBinding(DefaultParameterSetName='Install')]
 param(
-    [string]$CodexExe
+    [Parameter(ParameterSetName='Install')]
+    [string]$CodexExe,
+    [Parameter(Mandatory, ParameterSetName='Register')]
+    [string]$RegisterProject,
+    [Parameter(Mandatory, ParameterSetName='Register')]
+    [string]$ProjectPath,
+    [Parameter(Mandatory, ParameterSetName='Unregister')]
+    [string]$UnregisterProject,
+    [Parameter(Mandatory, ParameterSetName='List')]
+    [switch]$ListProjects
 )
 
 $ErrorActionPreference = 'Stop'
 $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
+$configDir = Join-Path $env:USERPROFILE '.gemini\config'
+$projectsFile = if ($env:CODEX_WORKER_PROJECTS_FILE) { $env:CODEX_WORKER_PROJECTS_FILE } else { Join-Path $configDir 'codex_worker_projects.json' }
+$projectsDir = if ($env:CODEX_WORKER_PROJECTS_DIR) { $env:CODEX_WORKER_PROJECTS_DIR } else { Join-Path (Split-Path -Parent $PSScriptRoot) 'projects' }
+$stateDir = if ($env:CODEX_WORKER_STATE_DIR) { $env:CODEX_WORKER_STATE_DIR } else { Join-Path $PSScriptRoot 'state' }
+if ($PSCmdlet.ParameterSetName -ne 'Install') {
+    # Use only the standard library, including Python's Unicode casefold used by the worker.
+    $runtime = if ([IO.File]::Exists($python)) { $python } else { 'python' }
+    $registryArgs = @($PSCmdlet.ParameterSetName, $projectsFile, $projectsDir)
+    if ($RegisterProject) { $registryArgs += $RegisterProject, $ProjectPath }
+    if ($UnregisterProject) { $registryArgs += $UnregisterProject }
+    @'
+import json
+import msvcrt
+import os
+from pathlib import Path
+import re
+import sys
+from tempfile import NamedTemporaryFile
+
+action, file, managed, *args = sys.argv[1:]
+file = Path(file).absolute()
+
+def read():
+    try:
+        mapping = json.loads(file.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(mapping, dict) or not all(isinstance(p, str) and Path(p).is_absolute() for p in mapping.values()):
+        sys.exit("Expected a JSON object mapping aliases to absolute paths.")
+    if len({k.casefold() for k in mapping}) != len(mapping):
+        sys.exit("Conflicting aliases in registry.")
+    return mapping
+
+if action == "List":
+    print(json.dumps(read(), ensure_ascii=False, indent=2))
+    sys.exit()
+name = args[0]
+if (not re.fullmatch(r"[\w\-][\w .\-]{0,79}", name) or name.endswith((" ", ".")) or Path(name).is_reserved()):
+    sys.exit("Invalid project alias.")
+file.parent.mkdir(parents=True, exist_ok=True)
+with Path(str(file) + ".lock").open("a+b") as lock:
+    lock.seek(0)
+    msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+    mapping = read()
+    canonical = next((k for k in mapping if k.casefold() == name.casefold()), None)
+    if action == "Register":
+        target = Path(args[1]).resolve(strict=True)
+        if not target.is_dir():
+            sys.exit("ProjectPath must be a directory.")
+        root = Path(managed)
+        if root.is_dir() and any(p.name.casefold() == name.casefold() for p in root.iterdir()):
+            sys.exit("Alias conflicts with a managed project.")
+        if canonical and Path(mapping[canonical]) != target:
+            sys.exit("Alias already registered to another path. Unregister it first.")
+        mapping[canonical or name] = str(target)
+    else:
+        if canonical is None:
+            sys.exit("Unknown registered project.")
+        del mapping[canonical]
+    with NamedTemporaryFile(dir=file.parent, delete=False) as temp:
+        path = Path(temp.name)
+    try:
+        path.write_text(json.dumps(mapping, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(path, file)
+    finally:
+        path.unlink(missing_ok=True)
+print(str(file))
+'@ | & $runtime -I -B -X utf8 - @registryArgs
+    if ($LASTEXITCODE) { throw 'Project registry operation failed.' }
+    return
+}
 if (-not (Test-Path -LiteralPath $python)) {
     python -m venv (Join-Path $PSScriptRoot '.venv')
     if ($LASTEXITCODE) { throw 'Could not create the Python environment.' }
@@ -17,24 +98,13 @@ if (-not $CodexExe) {
     $desktop = Get-Command codex.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($desktop) { $CodexExe = $desktop.Source }
     elseif (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue) {
-        $package = Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -First 1
+        $package = Get-AppxPackage -Name 'OpenAI.Codex' | Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1
         if ($package) { $CodexExe = Join-Path $package.InstallLocation 'app\resources\codex.exe' }
     }
 }
 if (-not $CodexExe -or -not (Test-Path -LiteralPath $CodexExe -PathType Leaf)) {
     throw 'Pass the absolute path to the native Codex CLI with -CodexExe.'
 }
-$envConfig = [ordered]@{ CODEX_WORKER_CLI = (Resolve-Path -LiteralPath $CodexExe).Path }
-# Antigravity launched from the Start menu may not inherit a terminal's local proxy.
-foreach ($key in 'HTTPS_PROXY','HTTP_PROXY','ALL_PROXY') {
-    $value = [Environment]::GetEnvironmentVariable($key)
-    $uri = $null
-    if ([Uri]::TryCreate($value, [UriKind]::Absolute, [ref]$uri) -and $uri.IsLoopback -and
-        -not $uri.UserInfo -and $uri.Port -gt 0 -and $uri.Scheme -in 'http','https','socks5','socks5h') {
-        $envConfig[$key] = $uri.GetLeftPart([UriPartial]::Authority)
-    }
-}
-$configDir = Join-Path $env:USERPROFILE '.gemini\config'
 $configPath = Join-Path $configDir 'mcp_config.json'
 [IO.Directory]::CreateDirectory($configDir) | Out-Null
 $present = [IO.File]::Exists($configPath)
@@ -46,6 +116,25 @@ if (-not $config.PSObject.Properties['mcpServers']) {
 }
 if (-not ($config.mcpServers -is [pscustomobject])) { throw 'Expected an mcpServers object.' }
 $scriptPath = Join-Path $PSScriptRoot 'worker.py'
+$prior = $config.mcpServers.PSObject.Properties['codex_worker']
+if ($prior -and $scriptPath -notin $prior.Value.args) { throw 'A different server already uses codex_worker.' }
+$envConfig = [ordered]@{ CODEX_WORKER_CLI = (Resolve-Path -LiteralPath $CodexExe).Path }
+# Persist explicit overrides for hosts launched outside this shell.
+if ($env:CODEX_WORKER_PROJECTS_FILE) { $envConfig['CODEX_WORKER_PROJECTS_FILE'] = [IO.Path]::GetFullPath($projectsFile) }
+if ($env:CODEX_WORKER_PROJECTS_DIR) { $envConfig['CODEX_WORKER_PROJECTS_DIR'] = [IO.Path]::GetFullPath($projectsDir) }
+if ($env:CODEX_WORKER_STATE_DIR) { $envConfig['CODEX_WORKER_STATE_DIR'] = [IO.Path]::GetFullPath($stateDir) }
+# Antigravity launched from the Start menu may not inherit a terminal's local proxy.
+foreach ($key in 'HTTPS_PROXY','HTTP_PROXY','ALL_PROXY') {
+    $value = [Environment]::GetEnvironmentVariable($key)
+    if ([string]::IsNullOrWhiteSpace($value) -and $prior -and $prior.Value.env -and $prior.Value.env.PSObject.Properties[$key]) {
+        $value = [string]$prior.Value.env.PSObject.Properties[$key].Value
+    }
+    $uri = $null
+    if (-not [string]::IsNullOrWhiteSpace($value) -and [Uri]::TryCreate([string]$value, [UriKind]::Absolute, [ref]$uri) -and $uri.IsLoopback -and
+        -not $uri.UserInfo -and $uri.Port -gt 0 -and $uri.Scheme -in 'http','https','socks5','socks5h') {
+        $envConfig[$key] = $uri.GetLeftPart([UriPartial]::Authority)
+    }
+}
 # Let Antigravity distinguish worker versions when it refreshes its MCP settings.
 $envConfig['CODEX_WORKER_REVISION'] = (Get-FileHash -LiteralPath $scriptPath -Algorithm SHA256).Hash
 $entry = [ordered]@{
@@ -54,8 +143,6 @@ $entry = [ordered]@{
     env = $envConfig
     timeoutSeconds = 1860
 }
-$prior = $config.mcpServers.PSObject.Properties['codex_worker']
-if ($prior -and $scriptPath -notin $prior.Value.args) { throw 'A different server already uses codex_worker.' }
 $config.mcpServers | Add-Member NoteProperty codex_worker $entry -Force
 $new = $config | ConvertTo-Json -Depth 100
 if ($present -and $new -ceq $original) {
