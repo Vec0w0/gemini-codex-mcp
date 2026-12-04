@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import stat
+import time
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -162,42 +163,153 @@ def check_installer(w, temp, env):
     return manage
 
 
-# A real child process exercises Windows pipes, CLI flags and output files without a model or login.
+# Use a real child so EOF, blocked writes, interleaved requests and teardown exercise Windows pipes.
 FAKE_CLI = r"""
-import json, os, sys, time
+import json, os, sqlite3, sys, time
 from pathlib import Path
-scenario, thread, *args = sys.argv[1:]
-def send(kind, **fields):
-    print(json.dumps(dict(type=kind, **fields)), flush=True)
-def item(kind, body):
-    send(kind, item=body)
-if scenario == "stderr":
-    sys.stderr.buffer.write(b"discard-this-prefix" + b"x" * 200000 + b"END-OF-STDERR")
-    sys.exit(3)
-send("thread.started", thread_id=thread)
-if scenario == "stall":
-    time.sleep(60)
-if scenario == "writer":
-    sys.stderr.buffer.write(b"already has an active writer\n" + b"x" * 6000)
-    sys.exit(2)
-if scenario == "json-writer":
-    send("turn.failed", error={"message": "already has an active writer"})
-    sys.exit(2)
-sys.stdin.buffer.read()
-cmd = {"type": "command_execution", "command": "first"}
-item("item.started", cmd)
-for i in range(22):
-    item("item.completed", dict(cmd, command=str(i) + "-" * 600))
-if scenario in ("events", "failed"):
-    item("item.completed", {"type":"file_change", "changes":[{"path":"a.txt"},
-         {"path":os.path.abspath("a.txt")}, {"path":"../outside"}, {}, {"path":"b.txt"}]})
-if scenario == "failed":
-    send("turn.failed", error={"message":"fixture failed"})
-    sys.exit(1)
-if scenario == "fallback":
-    Path("from command.txt").write_text("ok", encoding="utf-8")
-send("turn.completed", usage={"input_tokens":8, "cached_input_tokens":2, "output_tokens":3})
-Path(args[args.index("-o") + 1]).write_text("" if scenario == "empty" else "reply", encoding="utf-8")
+
+scenario, thread, directory = sys.argv[1:]
+directory = Path(directory)
+catalog = directory / "desktop-projects.json"
+trace = (directory / "requests.jsonl").open("w", encoding="utf-8", buffering=1)
+turn_id = "fixture-turn"
+
+def receive():
+    line = sys.stdin.buffer.readline()
+    if not line:
+        sys.exit(0)
+    msg = json.loads(line)
+    assert msg["jsonrpc"] == "2.0", msg
+    trace.write(json.dumps(msg) + "\n")
+    return msg
+
+def send(**fields):
+    print(json.dumps({"jsonrpc": "2.0", **fields}), flush=True)
+
+def notify(method, **params):
+    send(method=method, params={"threadId": thread, **params})
+
+def reverse(method, expected):
+    send(id=req["id"], method=method, params={})
+    assert receive() == {"jsonrpc": "2.0", "id": req["id"], **expected}
+
+def reject(message):
+    send(id=req["id"], error={"code": -32000, "message": message})
+
+while True:
+    req = receive()
+    method = req["method"]
+    p = req.get("params", {})
+    if method == "initialize":
+        assert req["id"] == 1 and p == {"clientInfo": {"name": "Codex Desktop", "version": "1.0.0"},
+                                       "capabilities": {"experimentalApi": True}}
+        send(id=1, result={})
+        assert receive() == {"jsonrpc": "2.0", "method": "initialized"}
+    elif method == "project/list":
+        if scenario == "list-error":
+            reject("projects unavailable")
+        elif p["cursor"] is None:
+            send(id=req["id"], result={"data": [{"id": "unrelated", "roots": [{"path": str(directory)}]}],
+                                      "nextCursor": "page2"})
+        else:
+            assert p == {"cursor": "page2"}
+            projects = json.loads(catalog.read_text()) if catalog.exists() else []
+            send(id=req["id"], result={"data": projects, "nextCursor": None})
+    elif method == "project/create":
+        if scenario == "create-error":
+            reject("project creation unavailable")
+            continue
+        projects.append({"id": "desktop-" + str(len(projects) + 1), "name": p["name"],
+                         "roots": [{"path": p["roots"][0]["path"].upper()}]})
+        catalog.write_text(json.dumps(projects))
+        send(id=req["id"], result={"project": projects[-1]})
+    elif method == "thread/start":
+        send(id=req["id"], result={"thread": {"id": thread, "projectId": p["projectId"]}})
+    elif method == "thread/name/set":
+        db = Path(os.environ["CODEX_WORKER_STATE_DIR"]) / "sessions.sqlite3"
+        with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
+            assert conn.execute("SELECT turns FROM sessions WHERE session_id=?", (thread,)).fetchone() == (0,)
+        conn.close()
+        if scenario == "list-error":
+            reject("title unavailable")
+        else:
+            send(id=req["id"], result={})
+    elif method == "thread/resume":
+        if scenario == "json-writer":
+            reject("already has an active writer")
+            continue
+        if scenario == "writer":
+            sys.stderr.buffer.write(b"already has an active writer\n" + b"x" * 6000)
+            sys.exit(2)
+        if scenario == "stderr":
+            os.close(0)
+            send(id=req["id"], result={"thread": {"id": thread, "projectId": projects[-1]["id"]}})
+            sys.stderr.buffer.write(b"discard-this-prefix" + b"x" * 200000 + b"END-OF-STDERR")
+            sys.exit(3)
+        project_id = None if scenario in ("fallback", "metadata-error") else projects[-1]["id"]
+        send(id=req["id"], result={"thread": {"id": thread, "projectId": project_id}})
+        if scenario == "blocked-input":
+            time.sleep(30)
+    elif method == "thread/metadata/update":
+        if scenario == "metadata-error":
+            reject("metadata unavailable")
+        else:
+            send(id=req["id"], result={})
+    elif method == "turn/start":
+        if scenario != "stall-after-response":
+            notify("turn/started", turn={"id": turn_id})
+        if scenario == "stall":
+            continue  # Wait for an interrupt before acknowledging turn/start.
+        if scenario == "linger":
+            for method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval",
+                           "execCommandApproval", "applyPatchApproval"):
+                reverse(method, {"result": {"decision": "decline"}})
+            reverse("item/tool/requestUserInput", {"result": {"answers": {}}})
+            reverse("item/permissions/requestApproval", {"result": {"permissions": {}}})
+            reverse("mcpServer/elicitation/request", {"result": {"action": "decline"}})
+            reverse("future/request", {"error": {"code": -32601, "message": "Unsupported server request in headless worker"}})
+        else:
+            send(id=req["id"], result={"turn": {"id": turn_id}})
+        if scenario == "stall-after-response":
+            continue
+        if scenario == "interrupted":
+            notify("error", error={"message": "already has an active writer"})
+            notify("turn/completed", turn={"status": "interrupted"})
+            continue
+        items = []
+        if scenario in ("linger", "failed"):
+            notify("item/started", item={"type": "commandExecution", "command": "first"})
+            for i in range(21):
+                command = {"id": str(i), "type": "commandExecution", "command": str(i) + "-" * 600}
+                notify("item/completed", item=command)
+            items.extend([command, {"id": "21", "type": "commandExecution", "command": "21-" + "-" * 600}])
+            change = {"id": "files", "type": "fileChange",
+                      "changes": [{"path": "a.txt"}, {"path": os.path.abspath("a.txt")}, {"path": "../outside"}, {}]}
+            notify("item/completed", item=change)
+            items.append({**change, "changes": [*change["changes"], {"path": "b.txt"}]})
+        if scenario == "failed":
+            notify("turn/completed", turn={"id": turn_id, "items": items, "status": "failed",
+                                          "error": {"message": "fixture failed"}})
+            continue
+        if scenario == "fallback":
+            Path("from command.txt").write_text("ok", encoding="utf-8")
+            items.append({"type": "commandExecution", "command": ["echo", "ok"]})
+        if scenario == "linger":
+            items.append({"id": "final", "type": "agentMessage", "phase": "final_answer", "text": " 最终答复 "})
+        notify("item/completed", item={"type": "agentMessage", "text": " " if scenario == "empty" else " reply "})
+        items.append({"type": "agentMessage", "text": " " if scenario == "empty" else "reply"})
+        notify("thread/tokenUsage/updated", tokenUsage={"last": {"inputTokens": 8, "cachedInputTokens": 2,
+                                                                "outputTokens": 3, "reasoningOutputTokens": 1}})
+        if scenario == "linger":
+            (directory / "completed-at").write_text(str(time.monotonic()))
+        notify("turn/completed", turn={"id": turn_id, "status": "completed", "items": items})
+        if scenario == "linger":
+            time.sleep(30)
+    elif method == "turn/interrupt":
+        assert p == {"threadId": thread, "turnId": turn_id}
+        send(id=req["id"], result={})
+    else:
+        raise AssertionError(req)
 """
 
 
@@ -273,9 +385,15 @@ async def check_turns(w, temp, manage):
     def fake(args, **kwargs):
         if args[0] != str(sys.executable):
             return launch(args, **kwargs)
-        calls.append(args)
-        return launch([sys.executable, "-I", "-B", "-X", "utf8", "-u", "-c", FAKE_CLI,
-                       scenario, thread, *args[1:]], **kwargs)
+        assert args[1:] == ["--disable", "apps", "--disable", "respect_system_proxy",
+                            "-c", "sandbox_workspace_write.network_access=false", "app-server", "--stdio"]
+        proc = launch([sys.executable, "-I", "-B", "-X", "utf8", "-u", "-c", FAKE_CLI,
+                       scenario, thread, str(temp)], **kwargs)
+        calls.append(proc)
+        return proc
+    def requests(method):
+        messages = (temp / "requests.jsonl").read_text(encoding="utf-8").splitlines()
+        return [msg["params"] for msg in map(json.loads, messages) if msg.get("method") == method]
     messages = []
     class Progress:
         async def report_progress(self, step, message):
@@ -288,17 +406,44 @@ async def check_turns(w, temp, manage):
         managed = await w.start_task("新项目", "创建项目")
         assert managed["project"] == str(w.PROJECTS / "新项目") and Path(managed["project"]).is_dir()
         assert managed["read_only"] is False and w.list_sessions("新项目")[0]["project"] == "新项目"
+        assert requests("turn/start") == [{"threadId": thread, "cwd": managed["workdir"], "approvalPolicy": "never",
+                                           "sandboxPolicy": {"type": "workspaceWrite", "networkAccess": False,
+                                                             "writableRoots": [managed["workdir"]]},
+                                           "input": [{"type": "text", "text": "创建项目"}]}]
+        for scenario in ("list-error", "create-error"):
+            thread = str(uuid4())
+            degraded = await w.start_task("兼容项目", "继续执行")
+            assert degraded["turns"] == 1 and degraded["reply"] == "reply"
+            assert requests("thread/start")[0]["projectId"] is None
+            assert bool(requests("project/create")) == (scenario == "create-error")
+        scenario = "linger"
         thread = str(uuid4())
-        first = await w.start_task("ALIAS", "\n  第一行    标题\n后文", True, reasoning_effort="low",
+        instruction = "\n  第一行    标题\n后文"
+        first = await w.start_task("ALIAS", instruction, True, reasoning_effort="low",
                                    model="example-model", worktree="existing", ctx=Progress())
+        elapsed = time.monotonic() - float((temp / "completed-at").read_text())
+        assert 2.9 <= elapsed < 8 and calls[-1].returncode not in (None, 0), elapsed
+        passed(f"completed turn survived a forced app-server shutdown after {elapsed:.2f}s")
         assert first["project"] == first["workdir"] == str(tree) and first["turns"] == 1
         assert first["read_only"] and first["changed_files"] == ["a.txt", "b.txt"]
-        assert first["usage"] == {"input_tokens": 8, "cached_input_tokens": 2, "output_tokens": 3}
+        assert first["usage"] == {"input_tokens": 8, "cached_input_tokens": 2, "cache_write_input_tokens": 0,
+                                  "output_tokens": 3, "reasoning_output_tokens": 1}
+        assert first["reply"] == "最终答复"
         assert [c.split("-")[0] for c in first["commands_run"]] == list(map(str, range(2, 22)))
         assert all(len(c) == 500 for c in first["commands_run"]) and messages[-1][1] == "本轮已完成"
         assert [step for step, msg in messages] == list(range(1, len(messages) + 1))
-        assert calls[-1][calls[-1].index("-s") + 1] == "read-only" and 'model_reasoning_effort="low"' in calls[-1]
-        assert calls[-1][calls[-1].index("-m") + 1] == "example-model"
+        assert {"会话已开始", "命令开始", "命令结束", "文件修改已上报"} <= {msg for _, msg in messages}
+        project_id = "desktop-2"
+        assert requests("project/list") == [{"cursor": None}, {"cursor": "page2"}]
+        assert requests("project/create") == [{"idempotencyKey": "codex-worker:" + w.path_key(repo), "name": "Alias",
+                                              "roots": [{"path": str(repo)}]}]
+        common = {"cwd": str(tree), "approvalPolicy": "never"}
+        assert requests("thread/start") == [{**common, "sandbox": "read-only", "developerInstructions": w.GUIDANCE,
+                                             "ephemeral": False, "projectId": project_id, "model": "example-model"}]
+        assert requests("thread/name/set") == [{"threadId": thread, "name": "第一行 标题"}]
+        assert requests("turn/start") == [{**common, "threadId": thread, "model": "example-model", "effort": "low",
+                                           "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
+                                           "input": [{"type": "text", "text": instruction}]}]
         saved, = w.list_sessions("alias")
         assert saved["project"] == "Alias" and saved["title"] == "第一行 标题"
         check_links(saved, Path(saved["workdir"]), thread)
@@ -307,31 +452,51 @@ async def check_turns(w, temp, manage):
         scenario = "fallback"
         (tree / "pre-existing.txt").write_text("dirty")
         resumed = await w.continue_task(thread, "write", False, "high")
-        assert calls[-1].index("-s") < calls[-1].index("resume") and "workspace-write" in calls[-1]
+        assert requests("project/list") == [{"cursor": None}, {"cursor": "page2"}] and not requests("project/create")
+        assert requests("thread/resume") == [{**common, "sandbox": "workspace-write", "developerInstructions": w.GUIDANCE,
+                                              "excludeTurns": True, "threadId": thread}]
+        assert requests("thread/metadata/update") == [{"threadId": thread, "projectId": project_id}]
+        assert requests("turn/start") == [{**common, "threadId": thread, "effort": "high",
+                                           "sandboxPolicy": {"type": "workspaceWrite", "networkAccess": False,
+                                                             "writableRoots": [str(tree)]},
+                                           "input": [{"type": "text", "text": "write"}]}]
+        assert resumed["commands_run"] == ["echo ok"] and resumed["reply"] == "reply"
         assert resumed["session_id"] == thread and not resumed["read_only"] and resumed["turns"] == 2
         assert resumed["changed_files"] == ["from command.txt"] and resumed["workdir"] == str(tree)
         check_links(resumed, tree, thread)
         scenario = "failed"
         err = await must_fail(w.continue_task(thread, "check", True), thread)
         assert "a.txt" in err and "fixture failed" in err
+        assert not requests("thread/metadata/update")
         assert w.list_sessions("Alias")[0] == {**saved, "updated_utc": w.list_sessions("Alias")[0]["updated_utc"],
                                               "read_only": False, "turns": 2}
-        for scenario in ("json-writer", "writer"):
+        for scenario in ("json-writer", "writer", "interrupted"):
             err = await must_fail(w.continue_task(thread, "check"), "请关闭或切走")
-            assert "start_task" in err and "workspace-write" in calls[-1]
+            assert "start_task" in err and requests("thread/resume")[0]["sandbox"] == "workspace-write"
+            if scenario == "interrupted":
+                assert "Turn interrupted" in err
         scenario = "stderr"
         err = await must_fail(w.continue_task(thread, "x" * 100_000), "END-OF-STDERR")
-        assert "discard-this-prefix" not in err and err.count("x") < 4096
+        assert "discard-this-prefix" not in err and err.endswith("END-OF-STDERR".rjust(4096, "x"))
         scenario = "empty"
         thread_before_empty = thread
         thread = str(uuid4())
         await must_fail(w.start_task("Alias", "empty", True, "x" * 85), "没有返回正文")
         empty = w.list_sessions("Alias")[0]
         assert empty["turns"] == 0 and empty["title"] == "x" * 80 and empty["session_id"] == thread
-        scenario = "stall"
-        with patch.object(w, "TURN_TIMEOUT", 0.5):
-            err = await must_fail(w.continue_task(thread, "x" * 100_000), "已中止")
-            assert thread in err and "changed_files=[]" in err and not w.is_locked(repo)
+        with patch.object(w, "TURN_TIMEOUT", 1.5):
+            for scenario in ("stall", "stall-after-response"):
+                err = await must_fail(w.continue_task(thread, "x" * 100_000), "已中止")
+                assert thread in err and "changed_files=[]" in err and not w.is_locked(repo)
+                assert requests("turn/interrupt") == [{"threadId": thread, "turnId": "fixture-turn"}]
+            scenario = "blocked-input"
+            await must_fail(w.continue_task(thread, "x" * 100_000), "已中止")
+            assert calls[-1].poll() not in (None, 0) and not w.is_locked(repo)
+            assert w.list_sessions("Alias")[0]["turns"] == 0
+        scenario = "metadata-error"
+        recovered = await w.continue_task(thread, "retry", model="resume-model")
+        assert requests("thread/metadata/update") and requests("thread/resume")[0]["model"] == "resume-model"
+        assert recovered["session_id"] == thread and recovered["turns"] == 1 and recovered["read_only"]
         # History uses activity time for project discovery and creation order for list_sessions.
         with w.database() as db:
             db.execute("UPDATE sessions SET updated_utc='2000-01-01' WHERE session_id=?", (thread,))
@@ -345,7 +510,8 @@ async def check_turns(w, temp, manage):
         for saved_id in (thread, thread_before_empty):
             await must_fail(w.continue_task(saved_id, "check"), "授权")
         assert len(calls) == count
-    passed("JSON events, progress, CLI flags, git dirty baseline, same-session mode/turns, failed and empty replies")
+    passed("desktop handshake, project pagination/create/reuse and graceful fallback, titles and legacy thread binding")
+    passed("interleaved server requests, turn items, progress, sandbox policies, git dirty baseline, failed and empty replies")
     passed("bounded stderr, broken stdin, JSON/stderr writer diagnostics, timeout cleanup, revoked/rebound external sessions")
 
 
@@ -402,6 +568,35 @@ async def check_transport(entry, env, w, live):
         assert record["title"] == TITLE and record["turns"] == 2 and not record["read_only"]
         check_links(record, Path(record["workdir"]), thread)
         passed("real read-only round, same-session write and recall, receipt, title, turns and desktop links")
+        desktop_db = Path.home() / ".codex/state_5.sqlite"
+        if desktop_db.is_file():
+            with closing(sqlite3.connect(desktop_db.as_uri() + "?mode=ro", uri=True)) as db:
+                row = db.execute("SELECT source, originator, project_id, name FROM threads WHERE id=?",
+                                 (thread,)).fetchone()
+            assert row and row[:2] == ("vscode", "Codex Desktop") and row[2] and row[3] == TITLE, row
+            passed("desktop thread source, originator, project_id and title in read-only state_5.sqlite")
+            proc = subprocess.Popen([str(w.resolve_codex_cli()), "--disable", "apps", "--disable",
+                                     "respect_system_proxy", "app-server", "--stdio"],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    text=True, encoding="utf-8", errors="replace",
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+            try:
+                for idx, (method, params) in enumerate((
+                    ("initialize", {"clientInfo": {"name": "Codex Desktop", "version": "1.0.0"},
+                                    "capabilities": {"experimentalApi": True}}),
+                    ("thread/delete", {"threadId": thread}),
+                    ("project/delete", {"projectId": row[2]}),
+                ), 1):
+                    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": idx, "method": method, "params": params}) + "\n")
+                    proc.stdin.flush()
+                    while line := proc.stdout.readline():
+                        if json.loads(line).get("id") == idx:
+                            break
+                    if idx == 1:
+                        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "initialized"}) + "\n")
+            finally:
+                proc.kill()
+                proc.wait()
 
 
 async def check_history(entry, env, temp, name):

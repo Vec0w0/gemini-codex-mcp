@@ -14,7 +14,6 @@ import re
 import shutil
 import sqlite3
 import subprocess
-from tempfile import NamedTemporaryFile
 from typing import Literal
 from urllib.parse import quote
 from uuid import UUID
@@ -34,10 +33,7 @@ Effort = Literal["low", "medium", "high", "xhigh"]
 GUIDANCE = """你是 Gemini 主控委派的本机 Codex 子智能体。请遵守项目 AGENTS.md 和用户权限。
 只在本轮指定的实际工作目录内工作，遵守本轮只读或可写权限。仅处理本地事务。
 需要发布、推送 GitHub、发外部消息、提升权限或跨项目操作时，把需求返回给主控，
-由用户本人另行授权。报告实际改动、验证和阻碍，方便主控验收并附上项目和对话链接。
-以下是 Gemini 的任务：
-
-"""
+由用户本人另行授权。报告实际改动、验证和阻碍，方便主控验收并附上项目和对话链接。"""
 
 server = FastMCP("codex_worker", instructions=(
     "先用 list_projects 和 list_sessions 找到项目与原会话。用 start_task 派发项目名、"
@@ -294,13 +290,26 @@ def validate_turn(instruction: str, reasoning_effort: Effort | None, model: str 
         raise ValueError("model 须为 1 到 64 位字母、数字、点、下划线或横线。")
 
 
-def write_prompt(stream, instruction):
-    try:
-        with stream:
-            stream.write((GUIDANCE + instruction).encode("utf-8"))
-            stream.flush()
-    except OSError:
-        pass  # A CLI that exits early can still explain why on either output pipe.
+class RpcError(Exception):
+    """The server rejected a JSON-RPC request."""
+
+
+def write_message(stream, message):
+    stream.write(json.dumps({"jsonrpc": "2.0", **message}, ensure_ascii=False).encode("utf-8") + b"\n")
+    stream.flush()
+
+
+def server_response(method):
+    if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval",
+                  "execCommandApproval", "applyPatchApproval"):
+        return {"result": {"decision": "decline"}}
+    if method == "item/tool/requestUserInput":
+        return {"result": {"answers": {}}}
+    if method == "item/permissions/requestApproval":
+        return {"result": {"permissions": {}}}
+    if method == "mcpServer/elicitation/request":
+        return {"result": {"action": "decline"}}
+    return {"error": {"code": -32601, "message": "Unsupported server request in headless worker"}}
 
 
 def read_tail(stream, tail: bytearray):
@@ -313,11 +322,146 @@ def read_tail(stream, tail: bytearray):
     return conflict
 
 
+class AppServerTurn:
+    def __init__(self, proc, readers, writer, project, ctx):
+        self.proc, self.readers, self.writer = proc, readers, writer
+        self.project, self.ctx = project, ctx
+        self.step = self.request_id = 0
+        self.thread_id = self.turn_id = None
+        self.ended = self.completed = self.writer_conflict = False
+        self.error = self.last_message = self.final_message = ""
+        self.usage = None
+        self.changed = {}
+        self.commands = deque(maxlen=20)
+        self.streamed_commands = set()
+
+    async def progress(self, message):
+        if self.ctx is not None:
+            self.step += 1
+            with suppress(Exception):
+                await self.ctx.report_progress(self.step, message=message)
+
+    def record_error(self, message):
+        if message:
+            self.error = message
+            self.writer_conflict |= "already has an active writer" in message.casefold()
+
+    async def completed_item(self, item, *, fallback=False):
+        kind = item.get("type")
+        if kind == "commandExecution":
+            command = item.get("command")
+            if isinstance(command, list):
+                command = " ".join(map(str, command))
+            if isinstance(command, str) and command:
+                key = item.get("id") or ("command", command)
+                if fallback and key in self.streamed_commands:
+                    return
+                if not fallback:
+                    self.streamed_commands.add(key)
+                self.commands.append(command[:500])
+            await self.progress("命令结束")
+        elif kind == "fileChange":
+            previous = len(self.changed)
+            for change in item.get("changes", []):
+                path = change.get("path") if isinstance(change, dict) else None
+                if isinstance(path, str) and path and len(self.changed) < 100:
+                    absolute = (self.project / path).resolve()
+                    if absolute != self.project and absolute.is_relative_to(self.project):
+                        self.changed[absolute.relative_to(self.project).as_posix()] = None
+            if not fallback or len(self.changed) > previous:
+                await self.progress("文件修改已上报")
+        elif kind == "agentMessage":
+            text = item.get("text", "").strip()
+            if text:
+                self.last_message = text
+                if item.get("phase") == "final_answer":
+                    self.final_message = text
+
+    async def notification(self, method, params):
+        if method == "error":
+            self.record_error((params.get("error") or {}).get("message") or params.get("message", ""))
+            return
+        if self.thread_id is None or params.get("threadId", self.thread_id) != self.thread_id:
+            return
+        turn = params.get("turn") or {}
+        event_turn = params.get("turnId") or turn.get("id")
+        if self.turn_id and event_turn and event_turn != self.turn_id:
+            return
+        if method == "turn/started":
+            self.turn_id = event_turn
+        elif method == "item/started" and params.get("item", {}).get("type") == "commandExecution":
+            await self.progress("命令开始")
+        elif method == "item/completed":
+            await self.completed_item(params.get("item", {}))
+        elif method == "thread/tokenUsage/updated":
+            last = (params.get("tokenUsage") or {}).get("last")
+            if isinstance(last, dict):
+                self.usage = {"input_tokens": last.get("inputTokens", 0),
+                              "cached_input_tokens": last.get("cachedInputTokens", 0),
+                              "cache_write_input_tokens": last.get("cacheWriteInputTokens", 0),
+                              "output_tokens": last.get("outputTokens", 0),
+                              "reasoning_output_tokens": last.get("reasoningOutputTokens", 0)}
+        elif method == "turn/completed":
+            for item in turn.get("items", []):
+                await self.completed_item(item, fallback=True)
+            status = turn.get("status")
+            if status == "completed":
+                self.ended = self.completed = True
+                await self.progress("本轮已完成")
+            elif status in ("failed", "interrupted"):
+                self.ended = True
+                self.record_error((turn.get("error") or {}).get("message") or f"Turn {status}")
+
+    def send(self, message):
+        # Serialize writes and close on one thread, even when a pipe write stalls.
+        return self.writer.submit(write_message, self.proc.stdin, message)
+
+    async def receive(self, request_id=None):
+        loop = asyncio.get_running_loop()
+        limit = 16 * 1024 * 1024
+        while not self.ended:
+            line = await loop.run_in_executor(self.readers, self.proc.stdout.readline, limit + 1)
+            if not line:
+                raise EOFError("app-server 已关闭 stdout。")
+            if len(line) > limit:
+                raise ValueError("Codex JSON 事件超过 16 MiB。")
+            msg = json.loads(line)
+            if "method" in msg:
+                if "id" in msg:
+                    await asyncio.wrap_future(self.send({"id": msg["id"], **server_response(msg["method"])}))
+                else:
+                    await self.notification(msg["method"], msg.get("params") or {})
+            elif request_id is not None and msg.get("id") == request_id:
+                if "error" in msg:
+                    raise RpcError(msg["error"].get("message") or str(msg["error"]))
+                return msg["result"]
+
+    async def request(self, method, params):
+        self.request_id += 1
+        await asyncio.wrap_future(self.send({"id": self.request_id, "method": method, "params": params}))
+        return await self.receive(self.request_id)
+
+    async def desktop_project(self, name, base):
+        cursor = None
+        with suppress(RpcError):
+            while True:
+                page = await self.request("project/list", {"cursor": cursor})
+                for project in page["data"]:
+                    if any(os.path.normcase(os.path.abspath(root["path"])) == os.path.normcase(str(base))
+                           for root in project["roots"]):
+                        return project["id"]
+                cursor = page.get("nextCursor")
+                if not cursor:
+                    break
+            result = await self.request("project/create", {"idempotencyKey": f"codex-worker:{path_key(base)}",
+                                                          "name": name, "roots": [{"path": str(base)}]})
+            return result["project"]["id"]
+        return None
+
+
 async def run_turn(name, base, source, project, instruction, read_only, session_id,
                    title, reasoning_effort, model, ctx):
-    with project_lock(project), NamedTemporaryFile(dir=STATE, prefix="reply-", suffix=".txt",
-                                                   delete_on_close=False) as reply_file:
-        reply_file.close()  # Windows: let the CLI open the output by name.
+    with project_lock(project):
         if session_id:
             # Read the last successful mode under the same lock as its update.
             with database() as db:
@@ -337,122 +481,99 @@ async def run_turn(name, base, source, project, instruction, read_only, session_
         else:
             project.mkdir(parents=True, exist_ok=True)
         before = None if read_only else await asyncio.to_thread(dirty_paths, project)
-        output = Path(reply_file.name)
-        mode = "read-only" if read_only else "workspace-write"
-        args = [str(cli), "--disable", "apps", "--disable", "respect_system_proxy", "-a", "never",
-                "exec", "-s", mode, "-C", str(project), "-c", "sandbox_workspace_write.network_access=false"]
-        if reasoning_effort:
-            args += ["-c", f'model_reasoning_effort="{reasoning_effort}"']
-        if model:
-            args += ["-m", model]
-        if session_id:
-            args.append("resume")
-        args += ["--skip-git-repo-check", "--json", "-o", str(output)]
-        if session_id:
-            args.append(session_id)
-        args.append("-")
-
-        changed = {}
-        commands = deque(maxlen=20)
-        usage = None
-        completed = False
-        error = ""
-        writer_conflict = False
         tail = bytearray()
-
-        loop = asyncio.get_running_loop()
-
-        async def read_events(stream, pipes):
-            nonlocal session_id, usage, completed, error, writer_conflict
-            step = 0
-            max_line = 16 * 1024 * 1024
-            while raw := await loop.run_in_executor(pipes, stream.readline, max_line + 1):
-                if len(raw) > max_line:
-                    raise ValueError("Codex JSON 事件超过 16 MiB。")
-                event = json.loads(raw)
-                if not isinstance(event, dict):
-                    continue
-                kind = event.get("type")
-                item = event.get("item")
-                item = item if isinstance(item, dict) else {}
-                message = ""
-                if kind == "thread.started":
-                    returned_id = str(UUID(event.get("thread_id", "")))
-                    if session_id and session_id != returned_id:
-                        raise ValueError("Codex 返回了不同的会话编号。")
-                    if not session_id:
-                        session_id = returned_id
-                        with database() as db:
-                            db.execute("""INSERT INTO sessions(session_id, project, read_only, title,
-                                          updated_utc, turns, workdir, registered_root)
-                                          VALUES(?, ?, ?, ?, CURRENT_TIMESTAMP, 0, ?, ?)""",
-                                       (returned_id, name, read_only, title, str(project),
-                                        str(base) if source == "registered" else ""))
-                    message = "会话已开始"
-                elif kind in ("item.started", "item.completed") and item.get("type") == "command_execution":
-                    command = item.get("command")
-                    if kind == "item.completed" and isinstance(command, str):
-                        commands.append(command[:500])
-                    message = "命令开始" if kind == "item.started" else "命令结束"
-                elif kind == "item.completed" and item.get("type") in ("file_change", "patch", "patch_apply"):
-                    changes = item.get("changes")
-                    for change in changes if isinstance(changes, list) else [item]:
-                        path = change.get("path") if isinstance(change, dict) else None
-                        if isinstance(path, str) and path and len(changed) < 100:
-                            absolute = Path(os.path.normpath(project / path))
-                            if absolute.is_relative_to(project) and absolute != project:
-                                changed[absolute.relative_to(project).as_posix()] = None
-                    message = "文件修改已上报"
-                elif kind == "turn.completed":
-                    completed = True
-                    usage = event.get("usage") if isinstance(event.get("usage"), dict) else None
-                    message = "本轮已完成"
-                elif kind in ("error", "turn.failed"):
-                    detail = event.get("error") or event.get("message", "")
-                    error = str(detail.get("message", "") if isinstance(detail, dict) else detail)
-                    writer_conflict |= "already has an active writer" in error.casefold()
-                if message and ctx is not None:
-                    step += 1
-                    with suppress(Exception):
-                        await ctx.report_progress(step, message=message)
-
         plain_path(project)
         if resolve_project(name, must_exist=True)[1:] != (base, source):
             raise ValueError("项目授权已撤销或改绑。")
+        args = [str(cli), "--disable", "apps", "--disable", "respect_system_proxy",
+                "-c", "sandbox_workspace_write.network_access=false", "app-server", "--stdio"]
         try:
             proc = subprocess.Popen(args, cwd=project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
         except OSError as exc:
             raise RuntimeError(f"Codex 启动失败，session_id={session_id or '尚未创建'}，changed_files=[]。{exc}") from exc
         failure = ""
-        # Dedicated readers also work on Windows tokens that disallow named
-        # overlapped pipes. Each turn can make progress independently of other turns.
-        with proc, ThreadPoolExecutor(max_workers=3) as pipes:
-            stdout_job = asyncio.create_task(read_events(proc.stdout, pipes))
-            stderr_job = loop.run_in_executor(pipes, read_tail, proc.stderr, tail)
-            stdin_job = loop.run_in_executor(pipes, write_prompt, proc.stdin, instruction)
-            jobs = (stdout_job, stderr_job, stdin_job)
+        # Anonymous pipes also work on Windows tokens that disallow overlapped named pipes.
+        with proc, ThreadPoolExecutor(max_workers=2) as readers, ThreadPoolExecutor(max_workers=1) as writer:
+            rpc = AppServerTurn(proc, readers, writer, project, ctx)
+            stderr_job = readers.submit(read_tail, proc.stderr, tail)
             try:
                 async with asyncio.timeout(TURN_TIMEOUT):
-                    done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_EXCEPTION)
-                    for job in done:
-                        job.result()
-                    code = await loop.run_in_executor(pipes, proc.wait)
-                if code or not completed or not session_id:
-                    failure = f"Codex 未完成，退出码 {code}。"
-                elif not output.is_file() or not (reply := output.read_text(encoding="utf-8").strip()):
-                    failure = "Codex 没有返回正文。"
+                    await rpc.request("initialize", {"clientInfo": {"name": "Codex Desktop", "version": "1.0.0"},
+                                                     "capabilities": {"experimentalApi": True}})
+                    await asyncio.wrap_future(rpc.send({"method": "initialized"}))
+                    project_id = await rpc.desktop_project(name, base)
+                    options = {"cwd": str(project), "sandbox": "read-only" if read_only else "workspace-write",
+                               "approvalPolicy": "never", "developerInstructions": GUIDANCE}
+                    if model:
+                        options["model"] = model
+                    if session_id is None:
+                        result = await rpc.request("thread/start", {**options, "ephemeral": False,
+                                                                   "projectId": project_id})
+                        session_id = str(UUID(result["thread"]["id"]))
+                        with database() as db:
+                            db.execute("""INSERT INTO sessions(session_id, project, read_only, title,
+                                          updated_utc, turns, workdir, registered_root)
+                                          VALUES(?, ?, ?, ?, CURRENT_TIMESTAMP, 0, ?, ?)""",
+                                       (session_id, name, read_only, title, str(project),
+                                        str(base) if source == "registered" else ""))
+                        await rpc.progress("会话已开始")
+                        with suppress(RpcError):
+                            await rpc.request("thread/name/set", {"threadId": session_id, "name": title})
+                    else:
+                        result = await rpc.request("thread/resume", {**options, "threadId": session_id,
+                                                                    "excludeTurns": True})
+                        thread = result["thread"]
+                        if thread["id"] != session_id:
+                            raise ValueError("Codex 返回了不同的会话编号。")
+                        await rpc.progress("会话已开始")
+                        if project_id and thread.get("projectId") != project_id:
+                            with suppress(RpcError):
+                                await rpc.request("thread/metadata/update", {"threadId": session_id,
+                                                                            "projectId": project_id})
+
+                    if read_only:
+                        policy = {"type": "readOnly", "networkAccess": False}
+                    else:
+                        policy = {"type": "workspaceWrite", "writableRoots": [str(project)], "networkAccess": False}
+                    params = {"threadId": session_id, "cwd": str(project), "approvalPolicy": "never",
+                              "sandboxPolicy": policy, "input": [{"type": "text", "text": instruction}]}
+                    if reasoning_effort:
+                        params["effort"] = reasoning_effort
+                    if model:
+                        params["model"] = model
+                    rpc.thread_id = session_id
+                    result = await rpc.request("turn/start", params)
+                    if not rpc.ended:
+                        rpc.turn_id = (result.get("turn") or {}).get("id") or rpc.turn_id
+                        await rpc.receive()
             except TimeoutError:
                 failure = "任务超过 30 分钟，已中止。"
+                if session_id and rpc.turn_id:
+                    rpc.send({"id": rpc.request_id + 1, "method": "turn/interrupt",
+                              "params": {"threadId": session_id, "turnId": rpc.turn_id}})
+            except RpcError as exc:
+                rpc.record_error(str(exc))
             except Exception as exc:
                 failure = f"读取 Codex 结果失败：{exc}"
             finally:
-                if proc.poll() is None:
-                    proc.kill()
-                stdout_job.cancel()
-                await asyncio.gather(*jobs, return_exceptions=True)
-                if not stderr_job.cancelled() and not stderr_job.exception():
-                    writer_conflict |= stderr_job.result()
+                writer.submit(proc.stdin.close)
+                try:
+                    await asyncio.to_thread(proc.wait, timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        await asyncio.to_thread(proc.wait)
+                rpc.writer_conflict |= await asyncio.wrap_future(stderr_job)
+
+        changed = rpc.changed
+        reply = rpc.final_message or rpc.last_message
+        if rpc.completed:
+            failure = "" if reply else "Codex 没有返回正文。"
+        else:
+            failure += f"Codex 未完成，退出码 {proc.returncode}。"
 
         if not changed and before is not None:
             after = await asyncio.to_thread(dirty_paths, project)
@@ -460,8 +581,8 @@ async def run_turn(name, base, source, project, instruction, read_only, session_
                 changed.update(dict.fromkeys(sorted(after - before)[:100]))
         if failure:
             stderr = tail.decode("utf-8", "replace").strip()
-            detail = error or stderr
-            if writer_conflict or "already has an active writer" in stderr.casefold():
+            detail = " ".join(filter(None, (rpc.error, stderr)))
+            if rpc.writer_conflict:
                 detail = ("该会话正被 Codex 桌面版打开并占用写入锁。请关闭或切走该对话后重试，"
                           "或用 start_task 新建会话。 " + detail)
             raise RuntimeError(f"{failure} session_id={session_id or '尚未创建'}，"
@@ -478,7 +599,7 @@ async def run_turn(name, base, source, project, instruction, read_only, session_
         return {
             "session_id": session_id, "project": str(project), "workdir": str(project),
             "read_only": read_only, "turns": updated["turns"], "reply": reply, "changed_files": list(changed),
-            "commands_run": list(commands), "usage": usage, **desktop_links(project, session_id),
+            "commands_run": list(rpc.commands), "usage": rpc.usage, **desktop_links(project, session_id),
         }
 
 
