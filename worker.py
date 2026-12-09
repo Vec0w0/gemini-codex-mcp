@@ -28,7 +28,8 @@ PROJECTS_FILE = Path(os.environ.get("CODEX_WORKER_PROJECTS_FILE")
                      or Path.home() / ".gemini/config/codex_worker_projects.json").absolute()
 _CACHED_CLI: Path | None = None
 TURN_TIMEOUT = 1800
-Effort = Literal["low", "medium", "high", "xhigh"]
+EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+Effort = Literal["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
 
 GUIDANCE = """你是 Gemini 主控委派的本机 Codex 子智能体。请遵守项目 AGENTS.md 和用户权限。
 只在本轮指定的实际工作目录内工作，遵守本轮只读或可写权限。仅处理本地事务。
@@ -284,8 +285,8 @@ def dirty_paths(directory: Path) -> set[str] | None:
 def validate_turn(instruction: str, reasoning_effort: Effort | None, model: str | None):
     if not instruction.strip() or len(instruction) > 100_000:
         raise ValueError("请输入 1 到 100000 字符的任务指令。")
-    if reasoning_effort is not None and reasoning_effort not in ("low", "medium", "high", "xhigh"):
-        raise ValueError("reasoning_effort 须为 low、medium、high 或 xhigh。")
+    if reasoning_effort is not None and reasoning_effort not in EFFORTS:
+        raise ValueError(f"reasoning_effort 须为 {'、'.join(EFFORTS)} 之一。")
     if model is not None and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", model):
         raise ValueError("model 须为 1 到 64 位字母、数字、点、下划线或横线。")
 
