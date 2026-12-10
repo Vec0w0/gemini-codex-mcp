@@ -401,15 +401,21 @@ const applyHostFonts = oO;
 
 const state = {
   data: null,
-  loading: true,
+  awaitingInitial: true,
+  refreshId: 0,
+  includeUsage: true,
   error: "",
   autoRefresh: true,
   canMessage: false,
-  canRefresh: true,
+  canRefresh: false,
 };
 
 const root = document.getElementById("root");
 let pollTimer = null;
+let fallbackTimer = null;
+let sequence = 0;
+let inputSequence = 0;
+let appliedSequence = -1;
 
 function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, (ch) => (
@@ -427,7 +433,7 @@ function fmtTokens(n) {
 }
 
 function fmtCountdown(resetsAt) {
-  if (!resetsAt) return "未知重置时间";
+  if (resetsAt == null || resetsAt === "") return "—";
   const diff = Math.max(0, Math.floor(Number(resetsAt) - Date.now() / 1000));
   if (diff <= 0) return "即将重置";
   const d = Math.floor(diff / 86400);
@@ -445,7 +451,16 @@ function fmtClock(resetsAt) {
   return dt.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 
+function percent(value) {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : null;
+}
+
+function fmtPercent(value) {
+  return value == null ? "—" : `${value}%`;
+}
+
 function levelClass(usedPercent, blocked) {
+  if (usedPercent == null) return "";
   if (blocked || usedPercent >= 85) return "err";
   if (usedPercent >= 65) return "warn";
   return "ok";
@@ -473,8 +488,8 @@ function renderWindowCard(win, fallbackTitle, blocked) {
   if (!win) {
     return `<div class="card"><div class="card-label">${esc(fallbackTitle)}</div><div class="empty">当前账号无该窗口限额数据</div></div>`;
   }
-  const used = Math.max(0, Math.min(100, Number(win.used_percent ?? 0)));
-  const rem = Math.max(0, 100 - used);
+  const used = percent(win.used_percent);
+  const rem = percent(win.remaining_percent);
   const cls = levelClass(used, blocked && used >= 100);
   const mins = win.window_mins ? `${Math.round(win.window_mins / 60)}h` : "";
   return `
@@ -484,10 +499,10 @@ function renderWindowCard(win, fallbackTitle, blocked) {
         ${mins ? `<span class="badge">${esc(mins)}</span>` : ""}
       </div>
       <div class="pct-row">
-        <span class="pct-main">已用 ${used}%</span>
-        <span class="pct-sub">剩余 ${rem}%</span>
+        <span class="pct-main">已用 ${fmtPercent(used)}</span>
+        <span class="pct-sub">剩余 ${fmtPercent(rem)}</span>
       </div>
-      <div class="track"><div class="fill ${cls}" style="width:${used}%"></div></div>
+      <div class="track"><div class="fill ${cls}" style="width:${used ?? 0}%"></div></div>
       <div class="reset-meta">
         <span data-countdown="${esc(win.resets_at || "")}">${esc(fmtCountdown(win.resets_at))}</span>
         <span>${win.resets_at ? "重置于 " + esc(fmtClock(win.resets_at)) : ""}</span>
@@ -499,15 +514,17 @@ function render() {
   const d = state.data;
   if (!d) {
     root.innerHTML = `<div class="card"><div class="empty">${
-      state.error ? "⚠️ " + esc(state.error) : "正在读取 GPT / Codex 实时配额…"
+      state.error ? "⚠️ " + esc(state.error) : (state.awaitingInitial || state.refreshId ? "正在读取 GPT / Codex 实时配额…" : "暂无额度数据")
     }</div></div>`;
     return;
   }
   const blocked = d.ordinary_usage_allowed === false;
-  const pUsed = Number(d.primary_window?.used_percent ?? 0);
-  const sUsed = Number(d.secondary_window?.used_percent ?? 0);
-  const statusCls = blocked ? "err" : (Math.max(pUsed, sUsed) >= 85 ? "warn" : "ok");
-  const statusText = blocked ? "已触发限流" : (Math.max(pUsed, sUsed) >= 85 ? "额度接近上限" : "额度充足");
+  const pUsed = percent(d.primary_window?.used_percent);
+  const sUsed = percent(d.secondary_window?.used_percent);
+  const unknown = d.ordinary_usage_allowed == null && pUsed == null && sUsed == null;
+  const high = pUsed >= 85 || sUsed >= 85;
+  const statusCls = unknown ? "" : blocked ? "err" : high ? "warn" : "ok";
+  const statusText = unknown ? "状态未知" : blocked ? "已触发限流" : high ? "额度接近上限" : "额度充足";
   const plan = d.plan_type || d.account_type || "codex";
   const updatedTime = d.fetched_at_epoch
     ? new Date(d.fetched_at_epoch * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })
@@ -528,14 +545,15 @@ function render() {
   if (Array.isArray(d.extra_limits) && d.extra_limits.length > 0) {
     const items = d.extra_limits.map((lim) => {
       const name = lim.limit_name || lim.model_slug || lim.limit_id || "独立模型配额";
-      const u = Number(lim.primary_window?.used_percent ?? 0);
+      const win = lim.primary_window ?? lim.secondary_window;
+      const u = percent(win?.used_percent);
       const cls = levelClass(u, false);
       return `<div class="session-item">
         <div class="session-main">
           <div class="session-title">${esc(name)}</div>
-          <div class="session-sub">${esc(fmtCountdown(lim.primary_window?.resets_at))}</div>
+          <div class="session-sub">${esc(fmtCountdown(win?.resets_at))}</div>
         </div>
-        <span class="badge ${cls}">已用 ${u}%</span>
+        <span class="badge ${cls}">已用 ${fmtPercent(u)}</span>
       </div>`;
     }).join("");
     extraHtml = `<div class="card"><div class="card-label">模型专项配额</div><div class="sessions">${items}</div></div>`;
@@ -549,7 +567,7 @@ function render() {
     const bars = buckets.length > 0 ? `
       <div class="bars">
         ${buckets.map((b) => {
-          const pct = Math.max(4, Math.round((Number(b.tokens || 0) / maxTok) * 100));
+          const pct = b.tokens == null ? 0 : Math.max(4, Math.round((Number(b.tokens) / maxTok) * 100));
           const shortDate = String(b.date || "").slice(5);
           return `<div class="bar-col" title="${esc(b.date)}: ${esc(fmtTokens(b.tokens))} tokens">
             <div class="bar" style="height:${pct}%"></div>
@@ -557,7 +575,7 @@ function render() {
           </div>`;
         }).join("")}
       </div>` : "";
-    const resetCredits = d.credits?.reset_credits_available ?? 0;
+    const resetCredits = d.credits?.reset_credits_available ?? "—";
     usageHtml = `
       <div class="card">
         <div class="card-head">
@@ -580,7 +598,7 @@ function render() {
       <div class="session-item">
         <div class="session-main">
           <div class="session-title">${esc(s.title || s.session_id)}</div>
-          <div class="session-sub">${esc(s.project)} · ${esc(s.turns)} 轮 · ${s.read_only ? "只读" : "可写"}</div>
+          <div class="session-sub">${esc(s.project)} · ${esc(s.turns ?? "—")} 轮 · ${s.read_only ? "只读" : "可写"}</div>
         </div>
         <span class="badge ${s.locked ? "warn" : ""}">${s.locked ? "执行中" : esc((s.updated_utc || "").slice(5, 16) || "就绪")}</span>
       </div>`).join("");
@@ -598,7 +616,7 @@ function render() {
         ${updatedTime ? `<span class="updated">更新于 ${esc(updatedTime)}</span>` : ""}
         ${state.canRefresh ? `
           <label class="toggle"><input id="autoToggle" type="checkbox" ${state.autoRefresh ? "checked" : ""}>45s 自动</label>
-          <button id="refreshBtn" type="button" ${state.loading ? "disabled" : ""}>${state.loading ? "刷新中…" : "⟳ 刷新"}</button>
+          <button id="refreshBtn" type="button" ${state.refreshId ? "disabled" : ""}>${state.refreshId ? "刷新中…" : "⟳ 刷新"}</button>
         ` : ""}
       </div>
     </div>
@@ -650,48 +668,72 @@ function applyHost(ctx) {
 
 const app = new App({ name: "CodexQuotaMonitor", version: "0.4.0" }, {});
 
-app.ontoolinput = () => {
-  state.loading = true;
+function applyResult(result, id) {
+  const data = unwrapResult(result);
+  if (!data) return;
+  const previous = state.data?.fetched_at_epoch;
+  const incoming = data.fetched_at_epoch;
+  const dated = Number.isFinite(previous) && Number.isFinite(incoming);
+  if (dated && incoming < previous) return;
+  if (id < appliedSequence && (!dated || incoming === previous)) return;
+  appliedSequence = Math.max(appliedSequence, id);
+  state.data = data;
+  state.awaitingInitial = false;
+  state.error = "";
+}
+
+function scheduleFallback() {
+  clearTimeout(fallbackTimer);
+  fallbackTimer = setTimeout(() => {
+    if (state.awaitingInitial && state.canRefresh) refreshNow();
+  }, 600);
+}
+
+app.ontoolinput = (input) => {
+  inputSequence = ++sequence;
+  state.includeUsage = input?.arguments?.include_usage ?? true;
+  state.refreshId = 0;
+  state.awaitingInitial = true;
+  state.data = null;
+  state.error = "";
+  scheduleFallback();
   render();
 };
 
 app.ontoolresult = (result) => {
-  state.loading = false;
   try {
-    const parsed = unwrapResult(result);
-    if (parsed) {
-      state.data = parsed;
-      state.error = "";
-    }
+    applyResult(result, inputSequence);
   } catch (err) {
-    state.error = err?.message || String(err);
+    if (inputSequence >= appliedSequence) state.error = err?.message || String(err);
   }
   render();
 };
 
 app.ontoolcancelled = () => {
-  state.loading = false;
+  state.awaitingInitial = false;
+  state.refreshId = 0;
   render();
 };
 
 app.onhostcontextchanged = (ctx) => applyHost(ctx);
 
 async function refreshNow() {
-  if (!state.canRefresh || state.loading) return;
-  state.loading = true;
+  if (!state.canRefresh || state.refreshId) return;
+  const id = ++sequence;
+  state.refreshId = id;
   render();
   try {
-    const res = await app.callServerTool({ name: "app_refresh_quota", arguments: { include_usage: true } });
-    const parsed = unwrapResult(res);
-    if (parsed) {
-      state.data = parsed;
-      state.error = "";
-    }
+    const result = await app.callServerTool({
+      name: "app_refresh_quota", arguments: { include_usage: state.includeUsage },
+    });
+    if (state.refreshId === id) applyResult(result, id);
   } catch (err) {
-    state.error = err?.message || String(err);
+    if (state.refreshId === id) state.error = err?.message || String(err);
   } finally {
-    state.loading = false;
-    render();
+    if (state.refreshId === id) {
+      state.refreshId = 0;
+      render();
+    }
   }
 }
 
@@ -719,11 +761,10 @@ setInterval(() => {
     state.canRefresh = Boolean(caps.serverTools ?? true);
     applyHost(app.getHostContext());
     schedulePoll();
-    setTimeout(() => {
-      if (!state.data && state.canRefresh) refreshNow();
-    }, 600);
+    scheduleFallback();
+    render();
   } catch (err) {
-    state.loading = false;
+    state.awaitingInitial = false;
     state.error = "MCP App 初始化失败：" + (err?.message || String(err));
     render();
   }
