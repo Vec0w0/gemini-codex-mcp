@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GPT / Codex 实时额度监控</title>
+<title>Gemini Codex MCP</title>
 <style>
   :root {
     color-scheme: light dark;
@@ -236,7 +236,7 @@
   .project-toolbar { justify-content: space-between; align-items: baseline; }
   .project-toolbar h2 { font-size: 14px; margin: 0 0 4px; }
   .project-toolbar button, .row-actions button { font-size: 11px; padding: 4px 7px; }
-  .scope button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+  .project-toolbar button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
   .project-list { display: grid; gap: 8px; }
   .project-toggle, .session-link {
     flex: 1; min-width: 0; border-color: transparent; text-align: left;
@@ -265,18 +265,18 @@
   .feedback { font-size: 12px; color: var(--ok); overflow-wrap: anywhere; }
   .feedback:empty { display: none; }
   .feedback.error { color: var(--err); }
-  .context-drawer {
-    margin: 6px 0 3px;
-    padding: 10px; border-radius: 8px;
-    background: var(--bg-secondary); border-left: 2px solid var(--accent);
+  .ctx-usage {
+    display: grid; grid-template-columns: auto auto; align-items: baseline; gap: 3px 6px;
+    min-inline-size: 0; max-inline-size: 100%; padding: 3px .4rem; line-height: 1.45; border-radius: 6px; background: var(--bg-secondary);
+    font-size: 11px; font-variant-numeric: tabular-nums; color: var(--text-secondary);
   }
-  .context-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .context-meta, .turn-meta { margin: 6px 0; font-size: 11px; color: var(--text-secondary); overflow-wrap: anywhere; }
-  .turn-list { max-height: 330px; overflow: auto; overscroll-behavior: contain; }
-  .turn-card { margin-top: 6px; padding: 8px 10px; border: 1px solid var(--border-primary); border-radius: 6px; }
-  .turn-card p { margin: 3px 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .turn-card strong { font-size: 11px; }
-  .turn-card ul { margin: 4px 0 0; padding-inline-start: 20px; }
+  .ctx-usage strong { font-weight: 600; white-space: nowrap; color: var(--text-primary); }
+  .ctx-usage .ctx-counts { text-align: end; font-size: 10px; white-space: nowrap; }
+  .ctx-usage .track { grid-column: 1 / -1; height: 4px; }
+  .project-sort { gap: 4px; padding-inline-start: 6px; border-inline-start: 1px solid var(--border-primary); }
+  @media (prefers-reduced-motion: reduce) {
+    .ctx-usage .fill { transition: none; }
+  }
   .empty { padding: 18px; text-align: center; color: var(--text-secondary); font-size: 12px; }
   @media (max-width: 540px) {
     .row-actions { width: 100%; }
@@ -412,7 +412,7 @@ const state = {
   models: [],
   workerOnly: false,
   expandedProjects: new Map(),
-  contexts: Object.create(null),
+  projectSort: "desktop",
   preferences: new Map(),
   feedback: null,
 };
@@ -545,7 +545,14 @@ function projectGroups(data) {
 }
 
 function visibleGroups() {
-  return state.groups.filter(group => !state.workerOnly || group.managed_by_worker);
+  const groups = state.groups.filter(group => !state.workerOnly || group.managed_by_worker);
+  const activity = group => (group.latest_updated_utc || "").replace(" ", "T").replace(/Z$/, "");
+  return groups.sort((a, b) => {
+    if (state.projectSort === "desktop" && (a.desktop_position != null || b.desktop_position != null)) {
+      return (a.desktop_position ?? Infinity) - (b.desktop_position ?? Infinity);
+    }
+    return activity(b).localeCompare(activity(a));
+  });
 }
 
 function optionsForEffort(model) {
@@ -572,11 +579,9 @@ function sessionMarkup(s) {
   const effortOptions = [option("", "默认档位", selectedEffort), ...efforts.map(e => option(e, e, selectedEffort))];
   const disabled = state.canRefresh ? "" : " disabled";
   const disablePref = pref.saving ? " disabled" : disabled;
-  const open = Boolean(state.contexts[id]?.open);
   const details = [
     s.turns == null ? "" : `${esc(s.turns)} 轮`,
     s.read_only == null ? "" : s.read_only ? "只读" : "可写",
-    s.tokens_used == null ? "" : `${esc(fmtTokens(s.tokens_used))} tok`,
     esc((s.updated_utc || "").replace("T", " ").slice(5, 16)),
   ].filter(Boolean).join(" · ");
   return `<button type="button" class="session-link" data-action="open-session"${disabled}
@@ -586,35 +591,24 @@ function sessionMarkup(s) {
         ${s.forked_from ? `<span class="badge" title="来源：${esc(s.forked_from)}">分叉续接</span>` : ""}
         ${s.locked ? '<span class="badge warn">执行中</span>' : ""}
       </span></button>
+    ${contextUsage(s)}
     <div class="row-actions">
       <select aria-label="会话模型" data-action="model"${disablePref}>${modelOptions.join("")}</select>
       <select aria-label="推理档位" data-action="effort"${disablePref}>${effortOptions.join("")}</select>
-      <button type="button" data-action="context" aria-expanded="${open}"${disabled}>📖 上下文</button>
       <button type="button" data-action="open-session"${disabled}>↗ 打开</button>
     </div>`;
 }
 
-function contextMarkup(entry) {
-  const data = entry.data;
-  const turns = data?.turns || [];
-  const cards = turns.map((turn, i) => {
-    const files = turn.files_changed || [];
-    return `<article class="turn-card">
-      <div class="turn-meta">第 ${esc(data.total_turns - turns.length + i + 1)} 轮</div>
-      <strong>👤 用户</strong><p>${esc(turn.user_text || "—")}</p>
-      <strong>🤖 Codex</strong><p>${esc(turn.assistant_text || "—")}</p>
-      <div class="turn-meta">执行命令 ${esc(turn.commands_count ?? 0)} 次 · 修改文件 ${esc(files.length)} 个
-        ${files.length ? `<ul>${files.map(path => `<li>${esc(path)}</li>`).join("")}</ul>` : ""}
-      </div></article>`;
-  }).join("");
-  return `<div class="context-head"><strong>会话上下文</strong>
-      <button type="button" data-action="refresh-context"${entry.loading || !state.canRefresh ? " disabled" : ""}>${
-        entry.loading ? "读取中…" : "↻ 刷新上下文"}</button></div>
-    ${entry.error ? `<div class="feedback error" role="alert">${esc(entry.error)}</div>` : ""}
-    ${data ? `<div class="context-meta">工作目录 ${esc(data.cwd || "—")}<br>
-      共 ${esc(data.total_turns)} 轮 · Token 用量 ${esc(fmtTokens(data.tokens_used))}
-      ${data.forked_from ? `<br>分叉来源 ${esc(data.forked_from)}` : ""}</div>
-      <div class="turn-list">${cards || '<div class="empty">暂无对话轮次</div>'}</div>` : ""}`;
+function contextUsage(s) {
+  const used = percent(s.context_used_percent);
+  if (used == null) return '<div class="ctx-usage">上下文 —</div>';
+  const level = used >= 85 ? "err" : used >= 65 ? "warn" : "ok";
+  return `<div class="ctx-usage">
+      <strong>上下文 ${fmtPercent(used)}</strong>
+      <span class="ctx-counts">${fmtTokens(s.context_used_tokens)} / ${fmtTokens(s.context_window_tokens)}</span>
+      <div class="track" role="progressbar" aria-label="上下文窗口占用" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${used}">
+        <div class="fill ${level}" style="width:${used}%"></div>
+      </div></div>`;
 }
 
 function setMarkup(node, markup) {
@@ -623,7 +617,6 @@ function setMarkup(node, markup) {
   node.renderedMarkup = markup;
 }
 
-// Preserve existing drawer nodes and their scroll positions when projects or sessions move.
 function syncRows(parent, items, keyOf, create, update) {
   const existing = new Map(Array.from(parent.children, node => [node.dataset.key, node]));
   let next = parent.firstElementChild;
@@ -641,17 +634,12 @@ function syncRows(parent, items, keyOf, create, update) {
 
 function createSession() {
   const row = document.createElement("article");
-  row.className = "session-card";
-  row.innerHTML = '<div class="session-row"></div><div class="context-drawer" hidden></div>';
+  row.className = "session-card session-row";
   return row;
 }
 
 function updateSession(row, session) {
-  const [controls, drawer] = row.children;
-  setMarkup(controls, sessionMarkup(session));
-  const entry = state.contexts[session.session_id];
-  drawer.hidden = !entry?.open;
-  if (!drawer.hidden) setMarkup(drawer, contextMarkup(entry));
+  setMarkup(row, sessionMarkup(session));
 }
 
 function createGroup() {
@@ -663,7 +651,7 @@ function createGroup() {
 
 function updateGroup(node, group) {
   const [header, list] = node.children;
-  const open = state.expandedProjects.get(groupKey(group));
+  const open = Boolean(state.expandedProjects.get(groupKey(group)));
   setMarkup(header, `<button type="button" class="project-toggle" data-action="project" aria-expanded="${open}"
         title="${esc(group.path)}"><span aria-hidden="true">${open ? "▼" : "▶"}</span>
       <span class="project-name">${esc(group.project)}</span>
@@ -685,6 +673,9 @@ function renderProjects() {
   scope.hidden = !hasDesktop;
   for (const btn of scope.children) {
     btn.setAttribute("aria-pressed", String(state.workerOnly === (btn.dataset.action === "worker-only")));
+  }
+  for (const btn of panel.querySelector(".project-sort").children) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.action === `sort-${state.projectSort}`));
   }
   const visible = visibleGroups();
   syncRows(panel.querySelector(".project-list"), visible, groupKey, createGroup, updateGroup);
@@ -713,23 +704,6 @@ async function callPanelTool(name, args) {
   return data;
 }
 
-async function loadContext(id, entry) {
-  if (entry.loading) return;
-  entry.loading = true;
-  entry.error = "";
-  renderProjects();
-  try {
-    const data = await callPanelTool("app_get_session_context", { session_id: id, max_turns: 10 });
-    if (data.session_id !== id || !Array.isArray(data.turns)) throw new Error("上下文结果无效。");
-    entry.data = data;
-  } catch (err) {
-    entry.error = "读取上下文失败：" + (err?.message || String(err));
-  } finally {
-    entry.loading = false;
-    renderProjects();
-  }
-}
-
 async function onProjectClick(event) {
   const control = event.target.closest("[data-action]");
   if (!control) return;
@@ -743,12 +717,8 @@ async function onProjectClick(event) {
     for (const group of visibleGroups()) state.expandedProjects.set(groupKey(group), action === "expand");
   } else if (action === "all-projects" || action === "worker-only") {
     state.workerOnly = action === "worker-only";
-  } else if (action === "context" || action === "refresh-context") {
-    const entry = state.contexts[id] ??= { open: false, loading: false, data: null, error: "" };
-    entry.open = action === "refresh-context" || !entry.open;
-    if (entry.open && !entry.loading && (!entry.data || action === "refresh-context")) {
-      return loadContext(id, entry);
-    }
+  } else if (action === "sort-desktop" || action === "sort-recent") {
+    state.projectSort = action === "sort-desktop" ? "desktop" : "recent";
   } else if (action === "open-project" || action === "open-session") {
     const args = action === "open-session" ? { session_id: id }
       : { project_path: state.groups.find(group => groupKey(group) === key).path };
@@ -806,11 +776,14 @@ function mountDashboard() {
             <button type="button" data-action="all-projects">全部项目</button>
             <button type="button" data-action="worker-only">仅协作项目</button></div></div>
         <div class="controls">
+          <div class="controls project-sort" role="group" aria-label="项目排序">
+            <button type="button" data-action="sort-desktop" aria-pressed="true">桌面顺序</button>
+            <button type="button" data-action="sort-recent" aria-pressed="false">最近活跃</button></div>
           <button type="button" data-action="expand">全部展开</button>
           <button type="button" data-action="collapse">全部收起</button></div>
       </div>
       <div id="projectFeedback" class="feedback" role="status" aria-live="polite"></div>
-      <div class="empty empty-projects" hidden>当前范围暂无会话</div>
+      <div class="empty empty-projects" hidden>当前范围暂无项目</div>
       <div class="project-list"></div>
     </section>`;
   const panel = document.getElementById("projectPanel");
@@ -904,7 +877,7 @@ function render() {
   document.getElementById("quotaSummary").innerHTML = `
     <div class="header">
       <div class="brand">
-        <span class="title">GPT / Codex 实时额度</span>
+        <span class="title">Gemini Codex MCP</span>
         <span class="badge plan">${esc(plan)}</span>
         <span class="badge ${statusCls}">${esc(statusText)}</span>
       </div>
@@ -977,10 +950,12 @@ function applyResult(result, id) {
   state.data = data;
   state.groups = projectGroups(data);
   state.models = Array.isArray(data.available_models) ? data.available_models : [];
-  state.groups.forEach((group, index) => {
-    const key = groupKey(group);
-    if (!state.expandedProjects.has(key)) state.expandedProjects.set(key, state.groups.length <= 2 || index === 0);
-  });
+  if (!state.expandedProjects.size) {
+    const groups = visibleGroups();
+    const firstActive = groups.find(group => group.sessions.length);
+    const expanded = groups.length > 2 && firstActive ? [firstActive] : groups.slice(0, 2);
+    for (const group of groups) state.expandedProjects.set(groupKey(group), expanded.includes(group));
+  }
   for (const [sessionId, edit] of state.preferences) {
     if (!edit.saving && id > edit.after) state.preferences.delete(sessionId);
   }
