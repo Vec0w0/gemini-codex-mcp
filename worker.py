@@ -17,6 +17,7 @@ from queue import Queue
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import threading
 import time
@@ -33,6 +34,9 @@ STATE = Path(os.environ.get("CODEX_WORKER_STATE_DIR") or HERE / "state").absolut
 PROJECTS_FILE = Path(os.environ.get("CODEX_WORKER_PROJECTS_FILE")
                      or Path.home() / ".gemini/config/codex_worker_projects.json").absolute()
 _CACHED_CLI: Path | None = None
+_ROLLOUT_CTX_CACHE = {}
+_ROLLOUT_CTX_LOCK = threading.Lock()
+_ROLLOUT_TAIL_BYTES = 256 * 1024
 TURN_TIMEOUT = 1800
 RPC_TIMEOUT = 15
 MODEL_LIST_TIMEOUT = 30
@@ -130,22 +134,23 @@ def desktop_project_url(project: Path) -> str:
     return "codex://new?path=" + quote(str(project), safe="")
 
 
-def desktop_links(project: Path, session_id: str) -> dict[str, str]:
+def desktop_links(project: Path | None, session_id: str) -> dict[str, str]:
     return {
-        "desktop_project_url": desktop_project_url(project),
+        "desktop_project_url": desktop_project_url(project) if project else "",
         "desktop_chat_url": f"codex://threads/{session_id}",
     }
+
+
+def compare_project_names(left, right):
+    a, b = left.casefold(), right.casefold()
+    return (a > b) - (a < b)
 
 
 @contextmanager
 def database():
     plain_path(STATE).mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(STATE / "sessions.sqlite3", timeout=15)) as db, db:
-        def compare(left, right):
-            a, b = left.casefold(), right.casefold()
-            return (a > b) - (a < b)
-
-        db.create_collation("CASEFOLD", compare)
+        db.create_collation("CASEFOLD", compare_project_names)
         db.row_factory = sqlite3.Row
         db.execute("BEGIN IMMEDIATE")
         db.execute("""CREATE TABLE IF NOT EXISTS sessions (
@@ -182,6 +187,7 @@ def session_reader():
         yield None
         return
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.create_collation("CASEFOLD", compare_project_names)
         db.row_factory = sqlite3.Row
         yield db if db.execute("SELECT 1 FROM sqlite_master WHERE name='sessions'").fetchone() else None
 
@@ -253,7 +259,7 @@ def desktop_threads(db, session_ids=None):
     columns = {row["name"] for row in desktop_rows(db, "PRAGMA table_info(threads)")}
     if "id" not in columns:
         return []
-    fields = [key for key in ("id", "project_id", "title", "cwd", "model", "reasoning_effort", "tokens_used",
+    fields = [key for key in ("id", "project_id", "name", "title", "cwd", "rollout_path", "model", "reasoning_effort", "tokens_used",
                               "updated_at_ms", "updated_at", "forked_from_id") if key in columns]
     query = "SELECT " + ", ".join(fields) + " FROM threads"
     if session_ids is not None:
@@ -269,12 +275,81 @@ def desktop_threads(db, session_ids=None):
     else:
         updated = next((key for key in ("updated_at_ms", "updated_at") if key in columns), "id")
     return desktop_rows(db, query + f" WHERE {archived}=0 AND ({source}='vscode' OR {pinned}!=0)"
-                                    f" ORDER BY {updated} DESC, id LIMIT 60")
+                                    f" ORDER BY {updated} DESC, id LIMIT 500")
 
 
 def desktop_thread(uid):
     with desktop_reader() as db:
         return next(iter(desktop_threads(db, [uid])), {})
+
+
+def desktop_title(thread):
+    title = (thread.get("name") or "").strip() or (thread.get("title") or "").strip()[:120]
+    return " ".join(title.split())
+
+
+def last_context_usage(tail):
+    partial = (None, None)
+    for line in reversed(tail.splitlines()):
+        if b'"token_count"' not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict) or event.get("type") != "event_msg":
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, dict) or payload.get("type") != "token_count":
+            continue
+        info = payload.get("info")
+        if not isinstance(info, dict):
+            continue
+        window = info.get("model_context_window")
+        window = window if type(window) is int else None
+        usage = info.get("last_token_usage")
+        usage = usage if isinstance(usage, dict) else {}
+        used = usage.get("total_tokens")
+        if type(used) is not int:
+            inputs, outputs = usage.get("input_tokens"), usage.get("output_tokens")
+            used = inputs + outputs if type(inputs) is int and type(outputs) is int else None
+        if used is not None and window is not None and window > 0:
+            return used, window
+        if partial == (None, None):
+            partial = used, window
+    return partial
+
+
+def rollout_usage(rollout_path):
+    if not rollout_path:
+        return None, None
+    path = Path(rollout_path)
+    key = os.path.normcase(str(path))
+    with suppress(OSError, ValueError):
+        st = path.stat()
+        if stat.S_ISREG(st.st_mode):
+            stamp = st.st_mtime_ns, st.st_size
+            with _ROLLOUT_CTX_LOCK:
+                cached = _ROLLOUT_CTX_CACHE.get(key)
+                if cached and cached[0] == stamp:
+                    return cached[1]
+            with path.open("rb", buffering=0) as stream:
+                stream.seek(max(0, st.st_size - _ROLLOUT_TAIL_BYTES))
+                usage = last_context_usage(stream.read(_ROLLOUT_TAIL_BYTES))
+            with _ROLLOUT_CTX_LOCK:
+                if key not in _ROLLOUT_CTX_CACHE and len(_ROLLOUT_CTX_CACHE) >= 1024:
+                    del _ROLLOUT_CTX_CACHE[next(iter(_ROLLOUT_CTX_CACHE))]
+                _ROLLOUT_CTX_CACHE[key] = stamp, usage
+            return usage
+    return None, None
+
+
+def context_metrics(rollout_path):
+    used, window = rollout_usage(rollout_path)
+    percent = None
+    if used is not None and window is not None and window > 0:
+        percent = round(min(window, max(0, used)) / window * 100, 1)
+    return {"context_used_tokens": used, "context_window_tokens": window, "context_used_percent": percent}
 
 
 def desktop_path(value):
@@ -981,11 +1056,15 @@ def usage_fields(response):
     return totals if any(v is not None for v in totals.values()) else None, [entry for _, entry in daily[-14:]]
 
 
+def worker_updated_column(db):
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
+    return "updated_utc" if "updated_utc" in columns else "created_utc"
+
+
 def recent_worker_rows(db, limit):
     if db is None:
         return []
-    columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
-    updated = "updated_utc" if "updated_utc" in columns else "created_utc"
+    updated = worker_updated_column(db)
     return [dict(row) for row in db.execute(f"SELECT * FROM sessions ORDER BY {updated} DESC, rowid DESC LIMIT ?",
                                             (limit,))]
 
@@ -1018,13 +1097,81 @@ def activity_order(stamp):
     return (stamp or "").replace(" ", "T").removesuffix("Z")
 
 
+def dashboard_group(name, root, *, desktop_id=None, position=None):
+    return {
+        "key": f"desktop:{desktop_id}" if desktop_id is not None else os.path.normcase(str(root)),
+        "project": name or (root.name or str(root) if root else desktop_id),
+        "path": str(root) if root else "", "desktop_position": position,
+        "desktop_project_url": desktop_project_url(root) if root else "",
+        "managed_by_worker": False, "locked": is_locked(root) if root else False,
+        "latest_updated_utc": "", "sessions": [],
+    }
+
+
+def desktop_project_groups(db):
+    projects = desktop_rows(db, "SELECT id, name, position FROM projects ORDER BY position ASC, id ASC")
+    if not projects:
+        # Older Desktop schemas have project names and roots but no sidebar position.
+        projects = desktop_rows(db, "SELECT id, name FROM projects ORDER BY id")
+    roots = {}
+    for row in desktop_rows(db, "SELECT project_id, path FROM project_roots WHERE path != '' ORDER BY path"):
+        roots.setdefault(row["project_id"], []).append(desktop_path(row["path"]))
+    by_id, by_path = {}, {}
+    for row in projects:
+        pid = row["id"]
+        paths = roots.get(pid, [])
+        group = dashboard_group(row["name"], paths[0] if paths else None, desktop_id=pid, position=row.get("position"))
+        by_id[pid] = group
+        for path in paths:
+            by_path.setdefault(os.path.normcase(str(path)), group)
+    return by_id, by_path
+
+
+def desktop_assignments(by_id, by_path):
+    db_path = desktop_db_path()
+    if db_path is None:
+        return {}
+    gs = {}
+    with suppress(OSError, ValueError):
+        gs = json.loads((db_path.parent / ".codex-global-state.json").read_text(encoding="utf-8-sig"))
+    if not isinstance(gs, dict):
+        return {}
+    aliases = by_id.copy()
+    by_host = gs.get("app-server-project-id-by-legacy-project-id-by-host") or {}
+    if isinstance(by_host, dict):
+        for host in sorted(by_host, key=lambda h: h not in ("local", "localhost")):
+            mapping = by_host[host]
+            if isinstance(mapping, dict):
+                for legacy_id, app_id in mapping.items():
+                    if isinstance(app_id, str) and app_id in by_id:
+                        aliases.setdefault(legacy_id, by_id[app_id])
+    local_projects = gs.get("local-projects") or {}
+    if isinstance(local_projects, dict):
+        for legacy_id, project in local_projects.items():
+            if not isinstance(project, dict) or not isinstance(project.get("rootPaths"), list):
+                continue
+            paths = [desktop_path(p) for p in project["rootPaths"] if isinstance(p, str) and p]
+            keys = [os.path.normcase(str(p)) for p in paths]
+            group = aliases.get(legacy_id) or next((by_path[k] for k in keys if k in by_path), None)
+            if group:
+                aliases[legacy_id] = group
+                for key in keys:
+                    by_path.setdefault(key, group)
+                if paths and not group["path"]:
+                    group.update(path=str(paths[0]), desktop_project_url=desktop_project_url(paths[0]),
+                                 locked=is_locked(paths[0]))
+    assignments = gs.get("thread-project-assignments") or {}
+    if not isinstance(assignments, dict):
+        return {}
+    return {uid: aliases[a["projectId"]] for uid, a in assignments.items()
+            if isinstance(a, dict) and isinstance(a.get("projectId"), str) and a["projectId"] in aliases}
+
+
 def dashboard_sessions():
     with desktop_reader() as desktop:
         visible = desktop_threads(desktop)
         threads = {row["id"]: row for row in visible}
-        names = {row["id"]: row["name"] for row in desktop_rows(desktop, "SELECT id, name FROM projects")}
-        roots = [(row["project_id"], desktop_path(row["path"])) for row in
-                 desktop_rows(desktop, "SELECT project_id, path FROM project_roots WHERE path != '' ORDER BY path")]
+        by_id, by_path = desktop_project_groups(desktop)
         workers, prefs = [], {}
         with suppress(sqlite3.Error, OSError), session_reader() as db:
             workers = recent_worker_rows(db, 60)
@@ -1033,61 +1180,69 @@ def dashboard_sessions():
             # Also enrich known worker sessions whose Desktop source is not visible in the panel.
             threads.update((row["id"], row) for row in desktop_threads(desktop, worker_ids - threads.keys()))
 
+    assignments = desktop_assignments(by_id, by_path)
+    groups = list(by_id.values())
+
+    def group_for_root(name, path):
+        key = os.path.normcase(str(path))
+        if key not in by_path:
+            by_path[key] = dashboard_group(name, path)
+            groups.append(by_path[key])
+        return by_path[key]
+
+    with suppress(sqlite3.Error, OSError, ValueError):
+        for entry in list_projects():
+            group = group_for_root(entry["project"], desktop_path(entry["path"]))
+            group["managed_by_worker"] = True
+            group["locked"] |= entry["locked"]
+            group["latest_updated_utc"] = max(group["latest_updated_utc"], entry["latest_updated_utc"] or "",
+                                              key=activity_order)
+
     recent = recent_sessions(workers)
-    sessions, known_paths, project_paths = {}, {}, {}
-    for row, summary in zip(workers, recent):
-        uid = row["session_id"]
-        root = Path(row.get("registered_root") or PROJECTS / row["project"])
-        directory = Path(summary["workdir"])
-        known_paths[directory] = known_paths[root] = (row["project"], root)
+    local = {row["session_id"]: (row, summary) for row, summary in zip(workers, recent)}
+    # Worker workdirs also identify their project for other Desktop threads in the same tree.
+    for uid in dict.fromkeys((*local, *threads)):
+        row, summary = local.get(uid, ({}, {}))
         thread = threads.get(uid, {})
-        if thread.get("project_id"):
-            project_paths.setdefault(thread["project_id"], root)
-        model, effort = preferred_settings(row, prefs.get(uid, {}))
-        sessions[uid] = (root, {**summary, "managed_by_worker": True, "model": model or thread.get("model"),
-                                "reasoning_effort": effort or thread.get("reasoning_effort"),
-                                "tokens_used": thread.get("tokens_used"), "forked_from": row.get("forked_from") or None,
-                                "updated_utc": max(summary["updated_utc"], desktop_updated_utc(thread), key=activity_order),
-                                **desktop_links(directory, uid)})
-
-    for pid, path in roots:
-        root = project_paths.setdefault(pid, path)
-        known_paths.setdefault(path, (names.get(pid) or root.name or str(root), root))
-    for thread in visible:
-        uid, pid = thread["id"], thread.get("project_id")
-        if uid in sessions:
-            continue
-        directory = desktop_path(thread.get("cwd")) or project_paths.get(pid)
-        if directory is None:
-            continue
-        match = next((known_paths[p] for p in (directory, *directory.parents) if p in known_paths), None)
-        name, root = match or (directory.name or str(directory), directory)
+        pid = thread.get("project_id")
+        group = by_id.get(pid) or assignments.get(uid)
+        directory = desktop_path(summary.get("workdir") or thread.get("cwd"))
+        if row:
+            root = desktop_path(row.get("registered_root")) or PROJECTS / row["project"]
+            group = group or group_for_root(row["project"], root)
+            by_path.setdefault(os.path.normcase(str(directory)), group)
+        elif not group:
+            if directory is None:
+                continue
+            keys = (os.path.normcase(str(p)) for p in (directory, *directory.parents))
+            group = next((by_path[k] for k in keys if k in by_path), None) or group_for_root(directory.name, directory)
         if pid:
-            root = project_paths.setdefault(pid, root)
-            name = names.get(pid) or name
-        model, effort = preferred_settings({}, prefs.get(uid, {}))
-        sessions[uid] = (root, {"session_id": uid, "title": thread.get("title") or "", "project": name,
-                                "workdir": str(directory), "turns": None, "read_only": None,
-                                "updated_utc": desktop_updated_utc(thread), "locked": is_locked(directory),
-                                "model": model or thread.get("model"), "reasoning_effort": effort or thread.get("reasoning_effort"),
-                                "tokens_used": thread.get("tokens_used"), "forked_from": thread.get("forked_from_id") or None,
-                                "managed_by_worker": False, **desktop_links(directory, uid)})
-
-    groups = {}
-    for root, session in sessions.values():
-        if root not in groups:
-            groups[root] = {"project": session["project"], "path": str(root), "managed_by_worker": False,
-                            "locked": is_locked(root), "desktop_project_url": desktop_project_url(root),
-                            "sessions": []}
-        group = groups[root]
+            by_id.setdefault(pid, group)
+        directory = directory or desktop_path(group["path"])
+        title = desktop_title(thread) or summary.get("title", "")
+        if summary:
+            summary["title"] = title
+        model, effort = preferred_settings(row, prefs.get(uid, {}))
+        session = {
+            "session_id": uid, "project": group["project"], "title": title, "workdir": str(directory) if directory else "",
+            "managed_by_worker": bool(row), "read_only": summary.get("read_only"), "turns": summary.get("turns"),
+            "locked": summary["locked"] if row else bool(directory and is_locked(directory)),
+            "updated_utc": max(summary.get("updated_utc") or "", desktop_updated_utc(thread), key=activity_order),
+            "model": model or thread.get("model"), "reasoning_effort": effort or thread.get("reasoning_effort"),
+            "tokens_used": thread.get("tokens_used"), "forked_from": row.get("forked_from") or thread.get("forked_from_id") or None,
+            **context_metrics(thread.get("rollout_path")), **desktop_links(directory, uid),
+        }
         group["sessions"].append(session)
-        group["managed_by_worker"] |= session["managed_by_worker"]
+        group["managed_by_worker"] |= bool(row)
         group["locked"] |= session["locked"]
-    for group in groups.values():
+        group["latest_updated_utc"] = max(group["latest_updated_utc"], session["updated_utc"], key=activity_order)
+    for group in groups:
         group["sessions"].sort(key=lambda s: activity_order(s["updated_utc"]), reverse=True)
-        group["latest_updated_utc"] = group["sessions"][0]["updated_utc"]
         group["session_count"] = len(group["sessions"])
-    return recent[:5], sorted(groups.values(), key=lambda g: activity_order(g["latest_updated_utc"]), reverse=True)
+    positioned = [g for g in groups if g["desktop_position"] is not None]
+    remaining = sorted((g for g in groups if g["desktop_position"] is None),
+                       key=lambda g: activity_order(g["latest_updated_utc"]), reverse=True)
+    return recent[:5], positioned + remaining
 
 
 async def quota_data(include_usage):
@@ -1116,17 +1271,17 @@ async def quota_data(include_usage):
     return data
 
 
-@server.resource(QUOTA_URI, name="GPT 实时额度监控", mime_type="text/html;profile=mcp-app",
+@server.resource(QUOTA_URI, name="Gemini Codex MCP", mime_type="text/html;profile=mcp-app",
                  meta={"ui": {"prefersBorder": False}})
 def quota_resource() -> str:
     return (HERE / "quota_app.html").read_text(encoding="utf-8")
 
 
 @server.tool(meta={"ui": {"resourceUri": QUOTA_URI, "visibility": ["model", "app"]},
-                   "com.google.antigravity/ui": {"entrypoints": [{"type": "aux_pane", "title": "GPT 实时额度"},
-                                                                  {"type": "global", "title": "GPT 实时额度"}]}})
+                   "com.google.antigravity/ui": {"entrypoints": [{"type": "aux_pane", "title": "Gemini Codex MCP"},
+                                                                  {"type": "global", "title": "Gemini Codex MCP"}]}})
 async def open_codex_quota(include_usage: bool = True) -> dict[str, Any]:
-    """打开 GPT 实时额度面板。"""
+    """打开 Gemini Codex MCP 额度与会话面板。"""
     return await quota_data(include_usage)
 
 
@@ -1179,62 +1334,41 @@ def app_open_in_codex(session_id: str | None = None, project_path: str | None = 
     return {"opened": True, "url": url}
 
 
-def turn_context(turn):
-    user_text, paths = [], {}
-    review = final = last = ""
-    commands = 0
-    for item in turn.get("items") or []:
-        kind = item.get("type")
-        if kind == "userMessage":
-            user_text.extend(part["text"] for part in item.get("content") or []
-                             if part.get("type") == "text" and isinstance(part.get("text"), str))
-        elif kind == "exitedReviewMode":
-            review = (item.get("review") or "").strip() or review
-        elif kind == "agentMessage":
-            message = (item.get("text") or "").strip()
-            if message:
-                last = message
-                if item.get("phase") == "final_answer":
-                    final = message
-        elif kind == "commandExecution":
-            commands += 1
-        elif kind == "fileChange":
-            for change in item.get("changes") or []:
-                path = change.get("path")
-                if isinstance(path, str) and path and len(paths) < 15:
-                    paths[path] = None
-    return {"turn_id": turn.get("id"), "status": turn.get("status"), "user_text": "\n".join(user_text)[:2000],
-            "assistant_text": (review or final or last)[:4000], "commands_count": commands, "files_changed": list(paths)}
-
-
 @server.tool()
 async def get_session_context(session_id: str, max_turns: int = 10) -> dict[str, Any]:
-    """读取会话最近 1 到 30 轮的用户正文、最终答复、命令数及变更路径。"""
+    """读取会话的上下文窗口占用、累计用量与桌面链接。max_turns 保留供旧调用方使用。"""
     uid = str(UUID(session_id))
     if not 1 <= max_turns <= 30:
         raise ValueError("max_turns 须在 1 到 30 之间。")
-    result = await _control.request("thread/read", {"threadId": uid, "includeTurns": True})
-    thread = result["thread"]
-    turns = thread.get("turns") or []
     with session_reader() as db:
         local = local_session(db, uid)
     desktop = desktop_thread(uid)
-    directory = desktop_path(thread.get("cwd") or local.get("workdir") or desktop.get("cwd"))
+    total_turns = local.get("turns")
+    thread = {}
+    if total_turns is None or not desktop:
+        try:
+            result = await _control.request("thread/read", {"threadId": uid, "includeTurns": total_turns is None})
+            thread = result["thread"]
+            if total_turns is None and isinstance(thread.get("turns"), list):
+                total_turns = len(thread["turns"])
+        except (RpcError, OSError, EOFError, ValueError):
+            if not desktop and "project" not in local:
+                raise
+    directory = desktop_path(desktop.get("cwd") or thread.get("cwd") or local.get("workdir"))
     if directory is None and local.get("project"):
         directory = Path(local.get("registered_root") or PROJECTS / local["project"])
-    return {"session_id": uid, "title": local.get("title") or thread.get("name") or desktop.get("title")
-            or thread.get("title") or thread.get("preview") or "", "cwd": str(directory) if directory else "",
+    return {"session_id": uid, "title": desktop_title(desktop) or desktop_title(thread) or local.get("title") or "",
+            "cwd": str(directory) if directory else "",
             "model": local["preferred_model"] or desktop.get("model") or thread.get("model"),
             "reasoning_effort": local["preferred_effort"] or desktop.get("reasoning_effort") or thread.get("reasoningEffort"),
             "forked_from": local.get("forked_from") or thread.get("forkedFromId") or desktop.get("forked_from_id"),
-            "tokens_used": desktop.get("tokens_used"), "total_turns": len(turns),
-            "turns": [turn_context(turn) for turn in turns[-max_turns:]],
-            **desktop_links(directory or Path(), uid)}
+            "tokens_used": desktop.get("tokens_used"), "total_turns": total_turns,
+            **context_metrics(desktop.get("rollout_path") or thread.get("path")), **desktop_links(directory, uid)}
 
 
 @server.tool(meta={"ui": {"visibility": ["app"]}})
 async def app_get_session_context(session_id: str, max_turns: int = 10) -> dict[str, Any]:
-    """在面板中读取会话上下文。"""
+    """读取面板会话的上下文窗口占用与用量指标。"""
     return await get_session_context(session_id, max_turns)
 
 
@@ -1762,17 +1896,18 @@ def list_projects() -> list[dict]:
         if key in projects:
             raise ValueError(f"外部项目与托管项目重名：{name}")
         projects[key] = (name, path, "registered")
-    with database() as db:
-        rows = db.execute("""SELECT * FROM (SELECT *, ROW_NUMBER() OVER (
-            PARTITION BY project COLLATE CASEFOLD ORDER BY updated_utc DESC, rowid DESC) AS rank
-            FROM sessions) WHERE rank = 1""")
-        latest = {}
-        for row in rows:
-            key = row["project"].casefold()
-            latest[key] = row
-            root = row["registered_root"]
-            projects.setdefault(key, (row["project"], Path(root) if root else PROJECTS / row["project"],
-                                      "registered" if root else "managed"))
+    latest = {}
+    with session_reader() as db:
+        if db is not None:
+            updated = worker_updated_column(db)
+            rows = db.execute(f"""SELECT * FROM (SELECT *, ROW_NUMBER() OVER (
+                PARTITION BY project COLLATE CASEFOLD ORDER BY {updated} DESC, rowid DESC) AS rank
+                FROM sessions) WHERE rank = 1""")
+            latest = {row["project"].casefold(): dict(row) for row in rows}
+    for key, row in latest.items():
+        root = row.get("registered_root")
+        projects.setdefault(key, (row["project"], Path(root) if root else PROJECTS / row["project"],
+                                  "registered" if root else "managed"))
     records = []
     for key, (name, path, source) in sorted(projects.items()):
         last = latest.get(key)
@@ -1780,8 +1915,8 @@ def list_projects() -> list[dict]:
         locked = is_locked(path) or (parent.is_dir() and any(is_locked(p) for p in parent.iterdir()))
         records.append({"project": name, "path": str(path), "source": source, "exists": path.is_dir(),
                         "locked": locked, "latest_session_id": last["session_id"] if last else None,
-                        "latest_title": last["title"] if last else None,
-                        "latest_updated_utc": last["updated_utc"] if last else None})
+                        "latest_title": last.get("title", "") if last else None,
+                        "latest_updated_utc": (last.get("updated_utc") or last.get("created_utc")) if last else None})
     return records
 
 

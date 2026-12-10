@@ -30,6 +30,7 @@ TITLE = "联调两阶段验证"
 OLD_ID = str(uuid4())
 DESKTOP_ID = str(uuid4())
 PINNED_ID = str(uuid4())
+WORKTREE_ID = str(uuid4())
 SENTINEL_EMAIL = "sentinel-private@example.com"
 PANEL_ONLY = {"app_refresh_quota", "app_open_in_codex", "app_set_session_model", "app_get_session_context"}
 MODEL_TOOLS = {
@@ -74,8 +75,10 @@ def check_plugin_bundle():
     manifest = json.loads((HERE / "plugin.json").read_text(encoding="utf-8"))
     allowed = {"name", "displayName", "description", "version", "logo", "repository", "suggestedPrompts",
                "author", "homepage", "disabled"}
-    assert set(manifest) <= allowed and manifest["name"] == "codex-worker" and manifest["version"] == "0.5.0"
+    assert set(manifest) <= allowed and manifest["name"] == "codex-worker" and manifest["version"] == "0.5.1"
+    assert manifest["displayName"] == "Gemini Codex MCP"
     assert len(manifest["suggestedPrompts"]) == 3 and all(manifest["suggestedPrompts"])
+    assert manifest["suggestedPrompts"][0] == "打开 Gemini Codex MCP 面板查看 GPT 剩余额度与各项目会话上下文占用率"
     logo = HERE / manifest["logo"]
     svg = ElementTree.fromstring(logo.read_text(encoding="utf-8"))
     assert svg.attrib.get("viewBox") == "0 0 256 256"
@@ -86,7 +89,7 @@ def check_plugin_bundle():
     assert skill.startswith("---\n") and "name: codex-collab" in skill and "review_changes" in skill
     readme = (HERE / "README.md").read_text(encoding="utf-8")
     for doc in (skill, readme):
-        assert "v0.5.0" in doc and all(name in doc for name in ALL_TOOLS)
+        assert "v0.5.1" in doc and all(name in doc for name in ALL_TOOLS)
     script = panel_script()
     assert "CodexQuotaMonitor" in script and "app_refresh_quota" in script
     node = shutil.which("node")
@@ -94,8 +97,8 @@ def check_plugin_bundle():
         raise RuntimeError("离线面板交互测试需要 Node.js。")
     result = subprocess.run([node, "-e", PANEL_VM], input=script, capture_output=True, encoding="utf-8", timeout=20)
     assert result.returncode == 0, result.stderr
-    passed("v0.5.0 manifest, rules, skill and README tool inventory")
-    passed("Node VM remaining quota, project accordion/filter, Desktop links, context cache, model selectors and 45s refresh")
+    passed("v0.5.1 manifest, suggested prompt, rules, skill and README tool inventory")
+    passed("Node VM Gemini Codex MCP title, empty projects, desktop/activity sorting, inline context meters, Desktop links, model/effort and 45s refresh")
     return script
 
 
@@ -103,26 +106,22 @@ def panel_script():
     path = HERE / "quota_app.html"
     assert path.stat().st_size < 10 * 1024 * 1024
     marker = b"const state = {"
-    chunks = []
     with path.open("rb", buffering=0) as stream:
         head = b"".join(stream.readline() for _ in range(291))
-        assert b'<script type="module">' in head
-        # Search backwards from EOF. The SDK aliases ahead of state leave a full block of clearance.
+        assert b"<title>Gemini Codex MCP</title>" in head and head.rstrip().endswith(b'<script type="module">')
+        # Stop at the first byte of the business script without reading the preceding SDK.
         pos = stream.seek(0, os.SEEK_END)
-        while pos:
-            length = min(pos, 64)
-            pos -= length
+        tail = bytearray()
+        while pos > len(head):
+            pos -= 1
             stream.seek(pos)
-            block = stream.read(length)
-            edge = block + (chunks[-1][:32] if chunks else b"")
-            chunks.append(block)
-            start = edge.find(marker)
-            if 0 <= start < length:
-                tail = b"".join(reversed(chunks))[start:]
+            tail.extend(stream.read(1))
+            if tail.endswith(marker[::-1]):
+                tail.reverse()
                 script, closing_tag, _ = tail.rpartition(b"</script>")
                 assert closing_tag
                 return script.decode("utf-8")
-            if b"const applyHostFonts" in edge:
+            if tail.endswith(b"const applyHostFonts"[::-1]):
                 break
     raise AssertionError("quota panel business script boundary missing")
 
@@ -210,16 +209,21 @@ const document = {
   querySelectorAll: selector => root.querySelectorAll(selector), createElement: tag => new Element(tag),
 };
 const calls = [], timers = new Map();
-let app, tick = 0, contextReads = 0;
+let app, tick = 0;
 const session = { session_id: "one", title: "<title>", model: "legacy-model", reasoning_effort: "ultra",
-  tokens_used: 1410000, turns: 2, forked_from: "parent" };
-const group = (name, managed, sessions) => ({ project: name, path: "C:\\" + name, managed_by_worker: managed,
-  session_count: sessions.length, sessions });
+  tokens_used: 5971414, turns: 2, forked_from: "parent",
+  context_used_percent: 63.1, context_used_tokens: 162994, context_window_tokens: 258400 };
+const edges = [[0, "ok"], [64.9, "ok"], [65, "warn"], [84.9, "warn"], [85, "err"], [null, null]];
+const otherSessions = edges.map(([pct], i) => ({session_id: "edge-" + i, context_used_percent: pct,
+  context_used_tokens: pct == null ? null : Math.round(pct * 10), context_window_tokens: pct == null ? null : 1000}));
+const group = (name, managed, pos, updated, sessions) => ({ project: name, path: "C:\\" + name, managed_by_worker: managed,
+  desktop_position: pos, latest_updated_utc: updated, session_count: sessions.length, sessions });
 const snapshot = { fetched_at_epoch: 100, plan_type: "plus", ordinary_usage_allowed: true,
   primary_window: { used_percent: 1, remaining_percent: 99 }, secondary_window: { used_percent: 65, remaining_percent: 35 },
   extra_limits: [{ limit_id: "sol", secondary_window: { used_percent: 85, remaining_percent: 15 } }],
   available_models: [{ id: "lite", supported_reasoning_efforts: ["low", "high"] }],
-  project_groups: [group("A", true, [session]), group("B", false, []), group("C", true, [])] };
+  project_groups: [group("A", true, 10, "2026-12-01T01:00:00Z", [session, ...otherSessions]),
+    group("C", true, null, "2026-12-01 20:00:00", []), group("B", false, 0, "", [])] };
 class FakeApp {
   constructor() { app = this; }
   async connect() {}
@@ -233,10 +237,6 @@ class FakeApp {
       case "app_set_session_model":
         Object.assign(session, { model: args.model, reasoning_effort: args.reasoning_effort });
         return { structuredContent: {...args} };
-      case "app_get_session_context":
-        ++contextReads;
-        return { content: [{ text: JSON.stringify({session_id: "one", cwd: "C:\\A", tokens_used: 1410000,
-          total_turns: 1, turns: [{user_text: "<input>", assistant_text: "<script>bad", commands_count: 1, files_changed: ["<path>"]}]}) }] };
       default: throw Error(name);
     }
   }
@@ -262,6 +262,7 @@ function action(el, name) {
   await fireTimer(600);
   assert.deepEqual(calls[0], ["app_refresh_quota", {include_usage: true}]);
   const summary = document.getElementById("quotaSummary");
+  assert.match(summary.markup, /class="title">Gemini Codex MCP<\/span>/);
   assert.match(summary.markup, /pct-main">剩余 99%/);
   assert.match(summary.markup, /pct-sub">已用 1%/);
   assert.match(summary.markup, /fill ok" style="width:99%/);
@@ -269,17 +270,26 @@ function action(el, name) {
   assert.match(summary.markup, /badge err">剩余 15%/);
   const panel = document.getElementById("projectPanel");
   const groups = () => panel.querySelectorAll(".project-group");
+  const keys = () => groups().map(g => g.dataset.key);
   const collapsed = () => groups().map(g => g.children[1].hidden);
-  assert.deepEqual(collapsed(), [false, true, true]);
+  assert.equal(action(panel, "sort-desktop").attrs["aria-pressed"], "true");
+  assert.deepEqual(keys(), ["C:\\B", "C:\\A", "C:\\C"]);
+  assert.deepEqual(collapsed(), [true, false, true]);
+  assert.match(groups()[0].children[0].markup, /0 个会话/);
+  await action(panel, "sort-recent").fire("click");
+  assert.deepEqual(keys(), ["C:\\C", "C:\\A", "C:\\B"]);
+  assert.equal(action(panel, "sort-recent").attrs["aria-pressed"], "true");
+  await action(panel, "sort-desktop").fire("click");
+  assert.deepEqual(keys(), ["C:\\B", "C:\\A", "C:\\C"]);
   await action(panel, "expand").fire("click");
   assert.deepEqual(collapsed(), [false, false, false]);
   await action(panel, "collapse").fire("click");
   assert.deepEqual(collapsed(), [true, true, true]);
-  await action(groups()[0], "project").fire("click");
+  await action(groups()[1], "project").fire("click");
   await action(panel, "worker-only").fire("click");
   assert.deepEqual(groups().map(g => g.dataset.key), ["C:\\A", "C:\\C"]);
   await action(panel, "all-projects").fire("click");
-  const g = groups()[0], row = g.querySelector(".session-card");
+  const g = groups()[1], [row, ...others] = g.querySelectorAll(".session-card");
   await action(g, "open-project").fire("click");
   assert.deepEqual(calls.at(-1), ["app_open_in_codex", {project_path: "C:\\A"}]);
   const buttons = row.querySelectorAll('[data-action="open-session"]');
@@ -288,14 +298,25 @@ function action(el, name) {
     await button.fire("click");
     assert.deepEqual(calls.at(-1), ["app_open_in_codex", {session_id: "one"}]);
   }
-  assert.match(row.children[0].markup, /1\.41M tok/);
-  assert.match(row.children[0].markup, /分叉续接/);
-  await action(row, "context").fire("click");
-  assert.deepEqual(calls.at(-1), ["app_get_session_context", {session_id: "one", max_turns: 10}]);
-  const drawer = row.children[1], scroll = drawer.querySelector(".turn-list");
-  scroll.scrollTop = 19;
-  assert.match(drawer.markup, /&lt;script&gt;bad/);
-  assert.match(drawer.markup, /&lt;path&gt;/);
+  assert.match(row.markup, /分叉续接/);
+  assert.match(row.markup, /&lt;title&gt;/);
+  assert.match(row.markup, /上下文 63\.1%/);
+  assert.match(row.markup, /163\.0K \/ 258\.4K/);
+  assert.equal(row.querySelector(".ctx-usage").querySelector(".ok").attrs.style, "width:63.1%");
+  assert.equal(others.length, edges.length);
+  for (const [i, r] of others.entries()) {
+    const [pct, level] = edges[i], meter = r.querySelector(".ctx-usage");
+    assert.ok(meter);
+    if (pct == null) {
+      assert.match(r.markup, /上下文 —/);
+      assert(!meter.querySelector(".track"));
+    } else {
+      assert.ok(r.markup.includes("上下文 " + pct + "%"));
+      assert.equal(meter.querySelector("." + level).attrs.style, "width:" + pct + "%");
+      assert.equal(meter.querySelector('[role="progressbar"]').attrs["aria-valuenow"], String(pct));
+    }
+  }
+  assert(!panel.querySelector(".context-drawer") && !panel.querySelector(".turn-card") && !panel.querySelector('[data-action="context"]'));
   const model = action(row, "model");
   assert.equal(model.value, "legacy-model");
   model.value = "lite";
@@ -307,21 +328,21 @@ function action(el, name) {
   await effort.fire("change");
   assert.deepEqual(calls.at(-1), ["app_set_session_model", {session_id: "one", model: "lite", reasoning_effort: "high"}]);
   snapshot.fetched_at_epoch++;
-  snapshot.project_groups.reverse();
+  snapshot.project_groups.find(group => group.project === "B").desktop_position = 20;
+  Object.assign(session, {context_used_percent: 85, context_used_tokens: 403750, context_window_tokens: 475000});
   await fireTimer(45000);
-  assert.equal(groups()[2], g);
-  assert.deepEqual(collapsed(), [true, true, false]);
-  assert(!drawer.hidden && drawer.querySelector(".turn-list") === scroll && scroll.scrollTop === 19);
+  assert.equal(groups()[0], g);
+  assert.deepEqual(collapsed(), [false, true, true]);
+  assert.equal(g.querySelector(".session-card"), row);
+  assert.match(row.markup, /上下文 85%/);
+  assert.equal(row.querySelector(".ctx-usage").querySelector(".err").attrs.style, "width:85%");
   assert.equal(document.getElementById("projectFeedback").textContent, "✓ 已保存");
   assert.equal(action(row, "effort").value, "high");
-  await action(row, "context").fire("click");
-  await action(row, "context").fire("click");
-  assert.equal(contextReads, 1);
-  await action(row, "refresh-context").fire("click");
-  assert.equal(contextReads, 2);
+  assert.ok(!calls.some(([name]) => name === "app_get_session_context"));
 
   app.ontoolresult({structuredContent: {plan_type: "legacy", fetched_at_epoch: 102,
     recent_sessions: ["X", "Y", "X"].map((project,i) => ({project, workdir: project, session_id: String(i)}))}});
+  await action(panel, "expand").fire("click");
   assert.deepEqual(collapsed(), [false, false]);
   assert.equal(groups()[0].children[1].children.length, 2);
   assert.match(summary.markup, /状态未知/);
@@ -367,41 +388,58 @@ def old_database(w):
     passed("concurrent four-column migration, preference and lineage defaults, CASEFOLD index, historical project")
 
 
+def token_count(window, **last_usage):
+    return json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {
+        "model_context_window": window, "last_token_usage": last_usage,
+        "total_token_usage": {"total_tokens": 5971414},
+    }}}) + "\n"
+
+
+def context_usage(record):
+    return record["context_used_tokens"], record["context_window_tokens"], record["context_used_percent"]
+
+
 def desktop_fixture(temp):
     path = temp / "state_5.sqlite"
     project = temp / "Desktop 项目"
     project.mkdir()
     cwd = "\\\\?\\" + str(project)
+    worktrees = temp / ".codex/worktrees"
+    rollout = temp / f"rollout-{DESKTOP_ID}.jsonl"
+    rollout.write_text(token_count(258400, total_tokens=42) + token_count(258400, total_tokens=162994)
+                       + '{"type":"event_msg","payload":{"type":"token_count","info":null}}\n', encoding="utf-8")
+    worker_rollout = temp / f"rollout-{OLD_ID}.jsonl"
+    worker_rollout.write_text(token_count(20, total_tokens=9), encoding="utf-8")
     with closing(sqlite3.connect(path)) as db, db:
         db.executescript("""
-            CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT);
+            CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT, position INTEGER);
             CREATE TABLE project_roots(project_id TEXT, path TEXT);
             CREATE TABLE threads(id TEXT PRIMARY KEY, project_id TEXT, title TEXT, cwd TEXT, source TEXT,
-                archived INTEGER, is_pinned INTEGER, updated_at INTEGER, model TEXT, reasoning_effort TEXT, tokens_used INTEGER);
-            INSERT INTO projects VALUES ('desktop', 'Desktop fixture');
+                archived INTEGER, is_pinned INTEGER, updated_at INTEGER, model TEXT, reasoning_effort TEXT,
+                tokens_used INTEGER, name TEXT, rollout_path TEXT);
+            INSERT INTO projects VALUES ('desktop', 'project', 7), ('empty', 'Empty Desktop', 0);
         """)
-        db.execute("INSERT INTO project_roots VALUES ('desktop', ?)", (cwd,))
-        db.executemany("INSERT INTO threads VALUES(?,?,?,?,?,?,?,?,?,?,?)", [
-            (DESKTOP_ID, "desktop", "Desktop chat", cwd, "vscode", None, 0, 1800000002, "desktop-model", "high", 1410000),
-            (PINNED_ID, None, "Pinned CLI", cwd, "cli", 0, 1, 1800000001, "pinned", "low", 0),
-            (OLD_ID, None, "Desktop duplicate", str(temp / "projects/Straße"), "vscode", 0, 0, 1700000000, "old", "low", 17),
-            (str(uuid4()), "desktop", "Archived", cwd, "vscode", 1, 1, 1900000000, None, None, 0),
-            (str(uuid4()), "desktop", "Unpinned CLI", cwd, "cli", 0, 0, 1900000001, None, None, 0),
+        db.executemany("INSERT INTO project_roots VALUES (?,?)", [("desktop", cwd), ("empty", str(temp / "empty"))])
+        db.executemany("INSERT INTO threads VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+            (DESKTOP_ID, "desktop", "private-first-prompt " * 100, cwd, "vscode", None, 0, 1800000002,
+             "desktop-model", "high", 5971414, " Desktop\n chat ", str(rollout)),
+            (PINNED_ID, None, "Pinned CLI", str(worktrees / "a/feature"), "cli", 0, 1, 1800000001, "pinned", "low", 0, None, None),
+            (WORKTREE_ID, None, "T\n" + "x" * 200, str(worktrees / "b/branch"), "vscode", 0, 0, 1800000000,
+             None, None, None, " ", None),
+            (OLD_ID, None, "Desktop duplicate", str(temp / "projects/Straße"), "vscode", 0, 0, 1700000000,
+             "old", "low", 17, None, str(worker_rollout)),
+            (str(uuid4()), "desktop", "Archived", cwd, "vscode", 1, 1, 1900000000, None, None, 0, None, None),
+            (str(uuid4()), "desktop", "Unpinned CLI", cwd, "cli", 0, 0, 1900000001, None, None, 0, None, None),
         ])
-    turns = [
-        {"id": "one", "items": [
-            {"type": "userMessage", "content": [{"type": "text", "text": "first"}, {"type": "image"},
-                                                 {"type": "text", "text": "second"}]},
-            {"type": "agentMessage", "text": "comment"}, {"type": "agentMessage", "text": "last"},
-            {"type": "commandExecution"}, {"type": "commandExecution"},
-            {"type": "fileChange", "changes": [{"path": p} for p in ["x", "x", "y"]]}]},
-        {"id": "two", "items": [{"type": "agentMessage", "phase": "final_answer", "text": "final"},
-                                 {"type": "agentMessage", "text": "later"}]},
-        {"id": "three", "items": [
-            {"type": "userMessage", "content": [{"type": "text", "text": "u" * 2001}]},
-            {"type": "agentMessage", "phase": "final_answer", "text": "fallback"},
-            {"type": "exitedReviewMode", "review": "r" * 4001},
-            {"type": "fileChange", "changes": [{"path": str(i)} for i in range(20)]}]}]
+    # The first worktree can only match by legacy-to-app ID, the second only by its legacy root.
+    gs = {"app-server-project-id-by-legacy-project-id-by-host": {"local": {"legacy-id": "desktop"}},
+          "local-projects": {"legacy-root": {"name": "historical", "rootPaths": [str(project).swapcase()]}},
+          "thread-project-assignments": {PINNED_ID: {"projectId": "legacy-id"}, WORKTREE_ID: {"projectId": "legacy-root"}}}
+    (temp / ".codex-global-state.json").write_text(json.dumps(gs), encoding="utf-8")
+    turns = [{"id": "one", "items": [
+        {"type": "userMessage", "content": [{"type": "text", "text": "private-user-body"}]},
+        {"type": "agentMessage", "phase": "final_answer", "text": "private-assistant-body"},
+    ]}]
     (temp / f"history-{DESKTOP_ID}.json").write_text(json.dumps(turns), encoding="utf-8")
     return path
 
@@ -674,8 +712,8 @@ while True:
         history_file(thread).write_text(json.dumps(inherited), encoding="utf-8")
         send(id=req["id"], result={"thread": {"id": thread}})
     elif method == "thread/read":
-        assert p == {"threadId": p["threadId"], "includeTurns": True}
-        send(id=req["id"], result={"thread": {"id": p["threadId"], "turns": history(p["threadId"])}})
+        assert type(p["includeTurns"]) is bool
+        send(id=req["id"], result={"thread": {"id": p["threadId"], "turns": history(p["threadId"]) if p["includeTurns"] else []}})
     elif method == "thread/name/set":
         db = Path(os.environ["CODEX_WORKER_STATE_DIR"]) / "sessions.sqlite3"
         with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
@@ -820,18 +858,33 @@ async def check_dashboard(w, temp, quota):
     before = fixture.read_bytes()
     assert w.desktop_db_path() == fixture
     groups = quota["project_groups"]
-    assert [g["project"] for g in groups] == ["Desktop fixture", "Straße"]
-    desktop, worker_group = groups
-    assert desktop["path"] == str(project) and not desktop["managed_by_worker"] and desktop["session_count"] == 2
-    ext, pinned = desktop["sessions"]
-    assert (ext["session_id"], ext["workdir"], ext["model"], ext["reasoning_effort"], ext["tokens_used"]) == (
-        DESKTOP_ID, str(project), "desktop-model", "high", 1410000)
+    assert [(g["project"], g["desktop_position"]) for g in groups] == [
+        ("Empty Desktop", 0), ("project", 7), ("Straße", None), ("Alias", None)]
+    empty, desktop, worker_group, alias = groups
+    assert all(g["session_count"] == 0 and g["sessions"] == [] for g in (empty, alias))
+    assert not empty["managed_by_worker"] and alias["managed_by_worker"]
+    assert desktop["path"] == str(project) and not desktop["managed_by_worker"] and desktop["session_count"] == 3
+    ext, pinned, legacy_root = desktop["sessions"]
+    assert (ext["session_id"], ext["workdir"], ext["title"], ext["model"], ext["reasoning_effort"], ext["tokens_used"]) == (
+        DESKTOP_ID, str(project), "Desktop chat", "desktop-model", "high", 5971414)
+    assert context_usage(ext) == (162994, 258400, 63.1)
     assert pinned["session_id"] == PINNED_ID and pinned["tokens_used"] == 0 and pinned["read_only"] is None
+    assert legacy_root["session_id"] == WORKTREE_ID and legacy_root["title"] == "T " + "x" * 118
+    for session in (pinned, legacy_root):
+        assert session["project"] == "project" and Path(session["workdir"]).is_relative_to(temp / ".codex/worktrees")
+        assert context_usage(session) == (None, None, None)
     merged, = worker_group["sessions"]
     assert (merged["session_id"], merged["project"], merged["title"], merged["turns"], merged["read_only"]) == (
-        OLD_ID, "Straße", "", 1, True)
+        OLD_ID, "Straße", "Desktop duplicate", 1, True)
     assert merged["managed_by_worker"] and merged["model"] == "old" and merged["tokens_used"] == 17
+    assert context_usage(merged) == (9, 20, 45.0)
     assert [s["session_id"] for s in quota["recent_sessions"]] == [OLD_ID]
+    with closing(sqlite3.connect(":memory:")) as legacy_db:
+        legacy_db.row_factory = sqlite3.Row
+        legacy_db.execute("CREATE TABLE threads(id INTEGER PRIMARY KEY, source TEXT, updated_at INTEGER)")
+        legacy_db.executemany("INSERT INTO threads VALUES (?, 'vscode', ?)", ((i, i) for i in range(501)))
+        assert [r["id"] for r in w.desktop_threads(legacy_db)] == list(range(500, 0, -1))
+    passed("Desktop position order, empty desktop/worker projects, worktree assignments by ID/root, sidebar titles, 500-thread cap and deduplication")
     assert w.set_session_model(DESKTOP_ID, "selected", "max")["session_id"] == DESKTOP_ID
     assert w.app_set_session_model(DESKTOP_ID, reasoning_effort="") == {
         "session_id": DESKTOP_ID, "model": "selected", "reasoning_effort": None}
@@ -840,27 +893,42 @@ async def check_dashboard(w, temp, quota):
                                 (DESKTOP_ID,)).fetchone()) == ("selected", "")
         assert db.execute("SELECT 1 FROM sessions WHERE session_id=?", (DESKTOP_ID,)).fetchone() is None
     refreshed = await w.app_refresh_quota()
-    updated = refreshed["project_groups"][0]["sessions"][0]
+    updated = next(s for g in refreshed["project_groups"] for s in g["sessions"] if s["session_id"] == DESKTOP_ID)
     assert updated["model"] == "selected" and updated["reasoning_effort"] == "high"
     with patch.dict(os.environ, CODEX_WORKER_DESKTOP_DB="none"):
         assert w.desktop_db_path() is None
-        assert [g["project"] for g in w.dashboard_sessions()[1]] == ["Straße"]
+        assert [g["project"] for g in w.dashboard_sessions()[1]] == ["Straße", "Alias"]
     await must_fail(asyncio.to_thread(w.set_session_model, str(uuid4()), "unknown"), "未知会话编号")
     assert fixture.read_bytes() == before
-    passed("remaining quota summary, project grouping/dedup/filter, Desktop path normalization, tokens and persistent external preferences")
+    passed("remaining quota summary, Desktop path normalization, cumulative tokens and persistent external preferences")
 
-    ctx = await w.get_session_context(DESKTOP_ID)
+    rollout = temp / f"rollout-{DESKTOP_ID}.jsonl"
+    with patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
+        ctx = await w.get_session_context(DESKTOP_ID)
+        panel_ctx = await w.app_get_session_context(DESKTOP_ID, max_turns=2)
+    assert all(call.args[0] != rollout for call in opened.call_args_list), "unchanged rollout reopened"
+    assert ctx == panel_ctx and context_usage(ctx) == (162994, 258400, 63.1)
+    assert set(ctx) == {"session_id", "title", "cwd", "model", "reasoning_effort", "forked_from", "tokens_used", "total_turns",
+                        "context_used_tokens", "context_window_tokens", "context_used_percent", "desktop_project_url", "desktop_chat_url"}
+    for data in (ctx, panel_ctx, quota["project_groups"]):
+        encoded = json.dumps(data)
+        assert all(value not in encoded for value in ("user_text", "assistant_text", "private-user-body",
+                                                      "private-assistant-body", "private-first-prompt"))
     assert (ctx["model"], ctx["reasoning_effort"], ctx["tokens_used"], ctx["cwd"], ctx["total_turns"]) == (
-        "selected", "high", 1410000, str(project), 3)
-    first, second, third = ctx["turns"]
-    assert first["user_text"] == "first\nsecond" and first["assistant_text"] == "last"
-    assert first["commands_count"] == 2 and first["files_changed"] == ["x", "y"]
-    assert second["assistant_text"] == "final"
-    assert third["assistant_text"] == "r" * 4000 and third["user_text"] == "u" * 2000
-    assert third["files_changed"] == list(map(str, range(15)))
-    assert (await w.app_get_session_context(DESKTOP_ID, max_turns=2))["turns"] == [second, third]
+        "selected", "high", 5971414, str(project), 1)
+    assert ctx["session_id"] == DESKTOP_ID and ctx["title"] == "Desktop chat"
     await must_fail(w.get_session_context(DESKTOP_ID, 31), "max_turns")
     check_links(ctx, project, DESKTOP_ID)
+    original = rollout.stat()
+    with rollout.open("a", encoding="utf-8") as stream:
+        stream.write(token_count(475000, input_tokens=400000, output_tokens=3750))
+    os.utime(rollout, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert context_usage(await w.get_session_context(DESKTOP_ID)) == (403750, 475000, 85.0)
+    data = rollout.read_bytes()
+    rollout.write_bytes(data.replace(b'"input_tokens": 400000', b'"input_tokens": 305000'))
+    os.utime(rollout, ns=(original.st_atime_ns, original.st_mtime_ns + 2_000_000_000))
+    assert context_usage(await w.app_get_session_context(DESKTOP_ID)) == (308750, 475000, 65.0)
+    passed("rollout last-token usage and input/output fallback, cache hit, size/mtime invalidation, both context APIs omit conversation text")
     with patch.object(w, "open_protocol_url") as opener:
         result = w.app_open_in_codex(session_id=DESKTOP_ID.upper())
         assert result == {"opened": True, "url": ctx["desktop_chat_url"]}
@@ -878,7 +946,7 @@ async def check_dashboard(w, temp, quota):
             else:
                 raise AssertionError(f"invalid protocol target accepted: {args}")
         assert opener.call_count == 3
-    passed("thread/read turn selection, text priority and bounds, file/command summaries; protocol URL dispatch and rejection")
+    passed("Desktop protocol URL dispatch and unknown target rejection")
 
 
 async def check_turns(w, temp, manage):
@@ -1206,8 +1274,11 @@ async def check_turns(w, temp, manage):
             check_links(branch, branch_dir, branch["session_id"])
             for sid, expected in ((child, ["remember source history", "continue on child"]),
                                   (branch["session_id"], ["remember source history", "inspect", "implement"])):
-                context = await w.get_session_context(sid, max_turns=len(expected))
-                assert [item["user_text"] for item in context["turns"]] == expected
+                # Check the fake server's inherited turns directly; panel APIs expose usage metrics.
+                history = json.loads((temp / f"history-{sid}.json").read_text(encoding="utf-8"))
+                instructions = [part["text"] for turn in history[-len(expected):] for item in turn["items"]
+                                if item["type"] == "userMessage" for part in item["content"] if part["type"] == "text"]
+                assert instructions == expected
             await w.aclose_control()
             passed("explicit fork inherits conversation history, changes permissions/model/effort and creates a same-project worktree")
 
@@ -1319,12 +1390,14 @@ async def check_transport(entry, env, w, temp, live, panel_js):
         assert all("ctx" not in tool.inputSchema["properties"] for tool in tools.values())
         open_meta = tools["open_codex_quota"].meta or {}
         assert open_meta["ui"]["resourceUri"] == w.QUOTA_URI
-        assert len(open_meta["com.google.antigravity/ui"]["entrypoints"]) == 2
+        assert open_meta["com.google.antigravity/ui"]["entrypoints"] == [
+            {"type": "aux_pane", "title": "Gemini Codex MCP"}, {"type": "global", "title": "Gemini Codex MCP"}]
         assert (tools["get_quota"].meta or {})["ui"]["resourceUri"] == w.QUOTA_URI
         assert (tools["app_refresh_quota"].meta or {})["ui"] == {"visibility": ["app"]}
 
         resources = (await client.list_resources()).resources
-        assert any(str(r.uri) == w.QUOTA_URI and r.mimeType == "text/html;profile=mcp-app" for r in resources)
+        assert any(str(r.uri) == w.QUOTA_URI and r.name == "Gemini Codex MCP" and r.mimeType == "text/html;profile=mcp-app"
+                   for r in resources)
         res_body = await client.read_resource(w.QUOTA_URI)
         assert "CodexQuotaMonitor" in res_body.contents[0].text
 

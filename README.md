@@ -1,6 +1,6 @@
 # 在 Antigravity 里让 Gemini 指挥 Codex
 
-**Gemini Codex MCP v0.5.0** 把本机 Codex CLI 和 Desktop 接入 Antigravity。先在本目录运行 `.\install.ps1` 并重载 Antigravity，再在 Gemini 对话框里描述任务。
+**Gemini Codex MCP v0.5.1** 把本机 Codex CLI 和 Desktop 接入 Antigravity。先在本目录运行 `.\install.ps1` 并重载 Antigravity，再在 Gemini 对话框里描述任务。
 
 > 新建项目「记账小工具」。你负责方案和验收，用 codex_worker 把实现交给 Codex。先做一个支持录入和合计的本地页面，做完告诉我文件在哪、验证了什么。
 
@@ -10,7 +10,7 @@
 
 换了 Gemini 对话也可以按项目名找回会话。例如「找出记账小工具最近的 Codex 会话，让它继续做」。如果同一项目有多个会话，可以指定先前返回的会话编号。
 
-也可以直接说「打开 GPT 实时额度监控面板」或「用另一个可用模型审查当前仓库未提交的改动，给我 Codex 对话链接」。
+也可以直接说「打开 Gemini Codex MCP 面板查看 GPT 剩余额度与各项目会话上下文占用率」或「用另一个可用模型审查当前仓库未提交的改动，给我 Codex 对话链接」。
 
 ## 在 Codex 桌面版查看
 
@@ -34,10 +34,10 @@ Gemini 负责拆任务和验收。工具通过本地标准输入输出启动 Cod
 | `start_task(project, instruction, read_only=False, title=None, reasoning_effort=None, model=None, worktree=None)` | 新建会话。可写任务按需创建托管目录，只读任务要求目录已存在。标题最多 80 字，省略时取指令的首个非空行。 |
 | `continue_task(session_id, instruction, read_only=None, reasoning_effort=None, model=None, fork_on_conflict=True)` | 续接原工作目录，默认沿用上次成功轮次的权限与会话偏好。遇到桌面写锁时自动分叉续跑。 |
 | `fork_task(session_id, instruction, read_only=None, title=None, reasoning_effort=None, model=None, worktree=None)` | 显式创建继承完整历史的新会话并执行任务。可切换权限、模型、档位或同项目的工作树。 |
-| `get_session_context(session_id, max_turns=10)` | 读取最近 1 至 30 轮的用户指令、最终答复、命令数与修改路径，并返回总轮数、可用的 Token 统计和分叉来源。 |
+| `get_session_context(session_id, max_turns=10)` | 查询上下文窗口占用率、已用 Token 数和容量，附带累计消耗、轮数等会话元数据及桌面链接。保留旧参数 `max_turns`，结果不含对话正文。 |
 | `set_session_model(session_id, model=None, reasoning_effort=None)` | 保存 worker 或 Desktop 会话的偏好。至少传一项，省略保留原值，空字符串清空该项。 |
 | `list_models(include_hidden=False)` | 从本机 CLI 分页读取当前模型目录，返回 ID、默认模型、输入模态以及各模型默认和支持的推理档位。 |
-| `open_codex_quota(include_usage=True)` | 打开 **GPT 实时额度** 右侧面板，也可从宿主全局入口启动。 |
+| `open_codex_quota(include_usage=True)` | 打开 **Gemini Codex MCP** 右侧面板，也可从同名的宿主全局入口启动。 |
 | `get_quota(include_usage=True)` | 返回结构化额度快照，支持 MCP Apps 的对话可显示内联卡片。 |
 | `review_changes(project, target_type="uncommitted", branch=None, commit_sha=None, instructions=None, title=None, reasoning_effort=None, model=None, worktree=None)` | 在独立的持久只读会话中发起原生代码审查，返回审查正文和桌面链接。 |
 | `list_worktrees(project)` | 列出归属该项目的受管工作树，包括路径、分支、HEAD、脏状态、执行锁及相对基础项目 HEAD 的领先和落后提交数。 |
@@ -48,16 +48,22 @@ Gemini 负责拆任务和验收。工具通过本地标准输入输出启动 Cod
 | --- | --- |
 | `app_refresh_quota(include_usage=True)` | 手动刷新和自动轮询都沿用打开时的 `include_usage`。 |
 | `app_open_in_codex(session_id=None, project_path=None)` | 在本机 Codex 桌面版打开指定会话或已知的项目、工作树目录。 |
-| `app_get_session_context(session_id, max_turns=10)` | 加载或刷新会话抽屉，与模型侧上下文工具共用实现。 |
+| `app_get_session_context(session_id, max_turns=10)` | 查询单个会话的窗口占用指标与元数据，返回字段与 `get_session_context` 相同。 |
 | `app_set_session_model(session_id, model=None, reasoning_effort=None)` | 保存行内选择的模型与推理档位，与模型侧偏好工具共用实现。 |
 
-## GPT 实时额度与模型选择
+## Gemini Codex MCP 面板
 
 右侧面板和内联卡片共用 MCP App 资源 `ui://codex-worker/quota.html`。主、次窗口的大字和进度条都显示剩余百分比，模型专项配额同样以剩余为主。旁边可看已用百分比和重置倒计时。剩余 15% 及以下标红，超过 15% 至 35% 标为琥珀色，未知数值显示为「—」。
 
 三个额度工具都接受空参数 `{}`。默认附带账号用量摘要、最近最多 14 条日用量、兼容旧版的最近 5 条 worker 会话、可用模型及项目分组。只看额度可传 `include_usage=False`。账号或用量接口不可用时仍可查看已取得的额度窗口。面板和模型目录共用按需启动的只读控制连接。
 
-项目区按最近活跃时间排列，合并最近 60 条 worker 会话和最多 60 条未归档的 Desktop 会话（来源为 VS Code 或已置顶），重复编号只显示一次。点项目标题可折叠或展开，右侧按钮可打开项目，点会话标题或「↗ 打开」可直达桌面对话。「仅协作项目」可筛选 worker 项目。「📖 上下文」可查看最近 10 轮，展开的抽屉可独立刷新。行内下拉框可保存模型与档位，包括仅存在于 Desktop 中的会话。面板可手动刷新，可见时默认每 45 秒刷新一次，保留折叠状态与已展开的上下文。
+桌面项目与 Codex Desktop 侧栏 1:1 对齐，包括 0 个会话的空项目。「桌面顺序」默认按 `projects.position` 排列，worker 独有的注册或托管项目按最近活跃时间接在后面。选择「最近活跃」可按活跃时间重排全部项目，「仅协作项目」可筛选 worker 项目。
+
+面板合并最近 60 条 worker 会话和最多 500 条未归档的桌面会话（来源为 VS Code 或已置顶），相同会话编号只列一次。工作树会话缺少 `project_id` 时，面板读取桌面数据库同目录的 `.codex-global-state.json`，用会话分配记录中的项目 ID、旧 ID 映射或项目根路径匹配所属项目。Windows 路径匹配忽略大小写。会话标题优先使用 `threads.name`，缺失时取 `threads.title` 的前 120 个字符。
+
+每条会话直接显示**上下文窗口占用率**（`context_used_percent`）及已用量／容量（`context_used_tokens` ／ `context_window_tokens`）。数据取自 rollout 末尾最近的有效 `token_count` 事件。占用率达到 65% 时进度条变为琥珀色，达到 85% 时变为红色，未知时显示「上下文 —」。会话行和上下文查询工具均不展示对话正文。`tokens_used` 单独记录累计消耗。
+
+点项目标题可折叠或展开，点「↗ 打开项目」或会话标题可跳转到 Codex。行内下拉框可保存模型与推理档位，包括仅存在于 Desktop 的会话。面板可手动刷新，可见时默认每 45 秒刷新一次并保留项目折叠状态。
 
 新任务、续接和代码审查都会在自己的连接握手后做**配额预检**。当 `ordinaryUsageAllowed` 明确为 `false`，worker 在桌面项目绑定、线程创建或恢复以及会话写库前结束本轮，提示耗尽窗口、UTC 重置时间和倒计时；缺失的时间标为未知。仅在旧版 CLI 返回方法不存在（`-32601`）时跳过这个接口错误。主窗口或次窗口用量达到 85% 会提示高用量，仍允许使用的任务可继续。
 
@@ -147,6 +153,6 @@ start_task(project="记账小工具", instruction="改进筛选界面", worktree
 .\.venv\Scripts\python.exe -I -B -X utf8 verify.py --live
 ```
 
-默认离线测试需要 Node.js。它在 VM 中执行面板业务脚本，检查点击、偏好保存及 45 秒刷新后的抽屉状态。Python 测试读取已有 MCP 注册（存在时），在临时目录中验证 stdio 工具和资源传输、PowerShell 注册、Git 工作树和 SQLite 迁移。独立的 Desktop 测试库提供项目、会话与 Token 记录。模拟 app-server 通过双向 JSON-RPC 验证会话续接、写锁分叉、上下文继承、权限、超时中断和慢退出回收。测试结束后清理临时目录。`--project "项目名"` 会从现有数据库取得只读快照，在副本上核对历史会话的实际工作目录与桌面链接。
+默认离线测试需要 Node.js。VM 执行面板业务脚本，验证项目排序、占用进度条、桌面跳转、偏好保存与 45 秒刷新。Python 测试读取已有 MCP 注册（存在时），在临时目录中验证 stdio 工具和资源传输、PowerShell 注册、Git 工作树和 SQLite 迁移。临时桌面数据库、全局状态文件和 rollout 日志用于核对空项目、工作树归属、占用率和缓存更新。模拟 app-server 通过双向 JSON-RPC 验证会话续接、写锁分叉、上下文继承、权限、超时中断和慢退出回收。测试结束后清理临时目录。`--project "项目名"` 会从现有数据库取得只读快照，在副本上核对历史会话的实际工作目录与桌面链接。
 
 `--live` 还需要可用的 Codex 登录与模型连接。首轮只读记住口令并核对目录仍为空，第二轮在同一会话切换为可写，创建 `receipt.txt` 并复述口令。本机存在 `~/.codex/state_5.sqlite` 时，测试以只读方式核对该会话的来源为 `vscode`、客户端为 `Codex Desktop`、项目编号非空且标题与派单一致。临时工作目录、回执、worker 数据库及联调产生的临时桌面项目和对话均随测试自动清理。
