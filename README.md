@@ -1,6 +1,6 @@
 # 在 Antigravity 里让 Gemini 指挥 Codex
 
-打开 Antigravity，在 Gemini 对话框里描述任务。例如：
+**Gemini Codex MCP v0.4.0** 把本机 Codex CLI 和 Desktop 接入 Antigravity。先在本目录运行 `.\install.ps1` 并重载 Antigravity，再在 Gemini 对话框里描述任务。
 
 > 新建项目「记账小工具」。你负责方案和验收，用 codex_worker 把实现交给 Codex。先做一个支持录入和合计的本地页面，做完告诉我文件在哪、验证了什么。
 
@@ -10,39 +10,63 @@
 
 换了 Gemini 对话也可以按项目名找回会话。例如「找出记账小工具最近的 Codex 会话，让它继续做」。如果同一项目有多个会话，可以指定先前返回的会话编号。
 
+也可以直接说「打开 GPT 实时额度监控面板」或「用另一个可用模型审查当前仓库未提交的改动，给我 Codex 对话链接」。
+
 ## 在 Codex 桌面版查看
 
 从 v0.3.0 起，worker 通过 `codex app-server --stdio` 以 `Codex Desktop` 身份派单。它按基础项目目录复用或创建桌面项目，把新会话和任务标题保存到该项目。关闭再打开 Codex 桌面版后，项目和对话仍保留在左侧栏，无需手动打开目录或置顶对话。
 
-派单、续接和查询会话时，Gemini 都会收到两个本地链接。
+派单、续接、原生代码审查和查询会话时，Gemini 都会收到两个本地链接。向用户汇报每个会话时，链接目标分别使用该条记录的 `desktop_chat_url` 和 `desktop_project_url` 原值。
 
 - **在 Codex 打开本次对话**，直接进入该次派单的原始对话。
 - **在 Codex 打开项目**，在本轮实际工作目录打开新对话输入框。使用 Git 工作树时，这个链接打开工作树，侧栏里的会话归在基础项目下。
 
 v0.1 和 v0.2 使用 `codex exec` 创建的会话可能被桌面侧栏过滤。它们仍可通过原会话链接打开。在 Gemini 里说「列出记账小工具的 Codex 会话，给我桌面版链接」。续接时，worker 会检查旧会话的项目归属，并在需要时补绑。如果本机 app-server 的项目接口返回错误，本轮仍可执行，项目归属要等下次成功绑定后才能确认。[Codex 桌面链接说明](https://learn.chatgpt.com/docs/app/commands#deep-links)
 
-## 项目与会话
+## 12 个 MCP 工具
 
 Gemini 负责拆任务和验收。工具通过本地标准输入输出启动 Codex CLI，使用本机已有的 Codex 登录。每次新派单会建立独立的 Codex 会话。交给 Codex 的是本次派单内容，Gemini 需要把相关方案和验收要求一起发给它。
 
 | Gemini 工具 | 用途 |
 | --- | --- |
+| `list_projects()` | 汇总托管目录、外部注册与历史项目，包括路径、来源、是否存在、是否有执行锁，以及最近活跃会话的编号、标题和时间。 |
+| `list_sessions(project=None, limit=20)` | 按创建顺序从新到旧列出全局或指定项目的会话。可取 1 至 50 条，含项目短名、标题、实际目录、权限、成功轮数、创建及活跃时间和两个桌面链接。 |
 | `start_task(project, instruction, read_only=False, title=None, reasoning_effort=None, model=None, worktree=None)` | 新建会话。可写任务按需创建托管目录，只读任务要求目录已存在。标题最多 80 字，省略时取指令的首个非空行。 |
 | `continue_task(session_id, instruction, read_only=None, reasoning_effort=None, model=None)` | 回到同一会话的实际工作目录。省略权限时沿用上次成功轮次的设置，显式传入可切换本轮权限。 |
-| `list_sessions(project=None, limit=20)` | 按创建顺序从新到旧列出全局或指定项目的会话。可取 1 至 50 条，含项目短名、标题、实际目录、权限、成功轮数、创建及活跃时间和两个桌面链接。 |
-| `list_projects()` | 汇总托管目录、外部注册与历史项目，包括路径、来源、是否存在、是否有执行锁，以及最近活跃会话的编号、标题和时间。同秒活跃时取较晚创建的会话。 |
+| `list_models(include_hidden=False)` | 从本机 CLI 分页读取当前模型目录，返回 ID、默认模型、输入模态以及各模型默认和支持的推理档位。 |
+| `open_codex_quota(include_usage=True)` | 打开 **GPT 实时额度** 右侧面板，也可从宿主全局入口启动。 |
+| `get_quota(include_usage=True)` | 返回结构化额度快照，支持 MCP Apps 的对话可显示内联卡片。 |
+| `app_refresh_quota(include_usage=True)` | 仅供面板调用。手动刷新和自动轮询都沿用打开时的 `include_usage`。 |
+| `review_changes(project, target_type="uncommitted", branch=None, commit_sha=None, instructions=None, title=None, reasoning_effort=None, model=None, worktree=None)` | 在独立的持久只读会话中发起原生代码审查，返回审查正文和桌面链接。 |
+| `list_worktrees(project)` | 列出归属该项目的受管工作树，包括路径、分支、HEAD、脏状态、执行锁及相对基础项目 HEAD 的领先和落后提交数。 |
+| `diff_worktree(project, worktree, stat_only=False)` | 汇总已提交、暂存、未暂存及未跟踪文件。返回文件清单、分类计数和最多 65,536 个 UTF-8 字节的补丁；`truncated` 指示截断，`stat_only=True` 跳过补丁。 |
+| `cleanup_worktree(project, worktree, force=False, delete_branch=False)` | 移除工作树并停用该目录的旧会话，默认保留分支。显式请求删分支时，回执单独报告删除结果。 |
+
+## GPT 实时额度与模型选择
+
+右侧面板和内联卡片共用 MCP App 资源 `ui://codex-worker/quota.html`。打开后可看主、次额度窗口、模型专项额度、用量百分比和重置倒计时。面板可手动刷新，开启自动刷新后每 45 秒在可见时更新一次。未知数值显示为「—」。
+
+三个额度工具都接受空参数 `{}`。默认附带账号用量摘要、最近最多 14 条日用量及最近 5 个本机会话。只看额度可传 `include_usage=False`。账号或用量接口不可用时仍可查看已取得的额度窗口。面板和模型目录共用按需启动的只读控制连接。
+
+新任务、续接和代码审查都会在自己的连接握手后做**配额预检**。当 `ordinaryUsageAllowed` 明确为 `false`，worker 在桌面项目绑定、线程创建或恢复以及会话写库前结束本轮，提示耗尽窗口、UTC 重置时间和倒计时；缺失的时间标为未知。仅在旧版 CLI 返回方法不存在（`-32601`）时跳过这个接口错误。主窗口或次窗口用量达到 85% 会提示高用量，仍允许使用的任务可继续。
+
+派单前可用 `list_models()` 核对模型 ID 和 `supported_reasoning_efforts`。worker 接受七档 `reasoning_effort`：`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`ultra`。选择当前模型支持的档位，并结合任务难度与可用额度决定是否提高强度。省略时沿用 CLI 默认值。
+
+## 项目与会话
 
 托管项目位于本工具同级的 `projects\项目名`。项目名支持中文和空格，也可使用下文注册的外部别名。一个实际工作目录同时运行一个任务。`locked` 汇总项目主目录及其工作树当前持有的执行锁。锁释放后磁盘上可以保留空的 `.lock` 文件。
 
 任务返回的 `project` 与 `workdir` 都是本轮实际目录的绝对路径。用 `session_id` 续接，读 `reply` 验收。`changed_files` 最多保留 100 条相对路径。可写 Git 项目缺少文件事件时，通过前后状态差集补充，排除任务开始时已脏的路径。`commands_run` 提供最近 20 条命令摘要，`usage` 来自 CLI 的本轮统计，缺失时为 `null`。支持 MCP 进度的客户端可接收会话、命令、文件改动和完成通知。
 
-每轮限时 30 分钟。超时时，worker 使用已取得的会话和轮次编号请求中断。轮次结束后，worker 关闭标准输入，给 app-server 最多 3 秒退出，再按需终止进程。正文直接取自协议返回的消息。收到成功完成通知和非空正文后就累计轮数并更新权限。新会话一旦取得编号就会入库，首轮失败时仍可用原编号续接，此时 `turns=0`。
+每轮限时 30 分钟。超时时，worker 使用已取得的会话和轮次编号请求中断。连接结束时，worker 在关闭标准输入前终止仍在运行的 Windows 进程树，以便子进程释放管道。收到成功完成通知和非空正文后就累计轮数并更新权限。新会话一旦取得编号就会入库，首轮失败时仍可用原编号续接，此时 `turns=0`。
+
+任务和审查回执的 `quota` 取自本轮额度快照，未取得有效快照时为 `null`。Gemini 在汇报末尾附上非空的 `quota.summary_line`，并用粗体突出非空的 `quota.warning_message`。
 
 中断时可在报错中查看会话编号和已识别的文件改动。升级前的四列会话保留原编号、创建时间和权限，初始轮数为 1。桌面版提示会话写入锁被占用时，关闭或切走该对话后重试，也可用 `start_task` 新开会话。
 
 ### 只读审阅后在同一会话实施
 
-先用 `list_projects()` 确认目录，用 `list_sessions(project="记账小工具")` 查找已有会话。以下为主控传参示例。
+先用 `list_projects()` 确认目录，用 `list_sessions(project="记账小工具")` 查找已有会话，用 `get_quota(include_usage=False)` 查看额度。以下为主控传参示例。
 
 ```python
 review = start_task(project="记账小工具", instruction="检查删除记录的实现，给出方案",
@@ -52,7 +76,18 @@ continue_task(session_id=review["session_id"], instruction="按已批准的方�
               read_only=False, reasoning_effort="medium")
 ```
 
-推理强度可选 `low`、`medium`、`high`、`xhigh`。`model` 接受 1 至 64 个 ASCII 字母、数字、点、横线或下划线，具体模型须对本机账号可用。向用户汇报时，使用返回的 `desktop_project_url` 和 `desktop_chat_url` 分别生成「在 Codex 打开项目」和「在 Codex 打开本次对话」两个 Markdown 链接。
+### 独立跨模型代码审查
+
+`review_changes` 用原生 `review/start` 审查指定目标。在 `model` 中填入 `list_models()` 返回的另一可用模型 ID，即可让独立模型复核实施结果。`reply` 优先返回原生审查正文。`worktree` 可指向已有受管工作树，省略时审查基础目录。
+
+| `target_type` | 对应参数和审查范围 |
+| --- | --- |
+| `uncommitted`（默认） | 审查当前未提交改动。 |
+| `branch` | 传 `branch` 指定已存在的基准分支，例如 `branch="main"`。 |
+| `commit` | 传 `commit_sha` 指定可解析为提交的修订，例如 `commit_sha="HEAD"`。worker 会解析完整提交 ID。 |
+| `custom` | 传非空 `instructions` 描述审查问题与范围。 |
+
+前三种目标要求授权目录本身是 Git 仓库顶层。每次只传所选目标对应的参数。`title`、`model` 和 `reasoning_effort` 对四种目标均可选。
 
 ### 注册外部项目
 

@@ -147,19 +147,84 @@ $config.mcpServers | Add-Member NoteProperty codex_worker $entry -Force
 $new = $config | ConvertTo-Json -Depth 100
 if ($present -and $new -ceq $original) {
     Write-Output "codex_worker registration is current in $configPath"
-    return
-}
-$tmp = Join-Path $configDir ('.codex_worker_' + [Guid]::NewGuid() + '.tmp')
-try {
-    [IO.File]::WriteAllText($tmp, $new, [Text.UTF8Encoding]::new($false))
-    if ($present) {
-        if ([IO.File]::ReadAllText($configPath) -cne $original) { throw 'Configuration changed; rerun installer.' }
-        $backup = "$configPath.codex-worker.$([DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')).bak"
-        [IO.File]::Replace($tmp, $configPath, $backup)
-    } else {
-        [IO.File]::Move($tmp, $configPath)
+} else {
+    $tmp = Join-Path $configDir ('.codex_worker_' + [Guid]::NewGuid() + '.tmp')
+    try {
+        [IO.File]::WriteAllText($tmp, $new, [Text.UTF8Encoding]::new($false))
+        if ($present) {
+            if ([IO.File]::ReadAllText($configPath) -cne $original) { throw 'Configuration changed; rerun installer.' }
+            $backup = "$configPath.codex-worker.$([DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')).bak"
+            [IO.File]::Replace($tmp, $configPath, $backup)
+        } else {
+            [IO.File]::Move($tmp, $configPath)
+        }
+    } finally {
+        if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
     }
-} finally {
-    if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+    Write-Output "Registered codex_worker in $configPath"
 }
-Write-Output "Registered codex_worker in $configPath"
+
+# Native plugin discovery scans each entry's immediate children.
+$pluginsPath = Join-Path $configDir 'plugins.json'
+@'
+import json
+import msvcrt
+import os
+from pathlib import Path
+import sys
+from tempfile import NamedTemporaryFile
+
+
+def register_plugin(config, root):
+    if not isinstance(config, dict):
+        sys.exit("Expected a JSON object in plugins.json.")
+    entries = config.setdefault("entries", [])
+    if not isinstance(entries, list):
+        sys.exit("Expected an entries array in plugins.json.")
+
+    parent, leaf = root.parent, root.name
+    matches = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            continue
+        source = Path(entry["path"]).expanduser()
+        if not source.is_absolute() or source.resolve() != parent:
+            continue
+        for key in ("include_only", "exclude"):
+            if key in entry and not isinstance(entry[key], list):
+                sys.exit(f"Expected an array for {key} in the plugins.json entry for {parent}.")
+        if leaf in entry.get("exclude", []):
+            sys.exit(f"plugins.json conflict: {leaf} is listed in exclude for {parent}. Resolve it before retrying.")
+        matches.append(entry)
+
+    if any("include_only" not in entry or leaf in entry["include_only"] for entry in matches):
+        return False
+    if matches:
+        matches[0]["include_only"].append(leaf)
+    else:
+        entries.append({"path": parent.as_posix(), "include_only": [leaf]})
+    return True
+
+
+file = Path(sys.argv[1])
+root = Path(sys.argv[2]).resolve()
+with Path(str(file) + ".lock").open("a+b") as lock:
+    lock.seek(0)
+    msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+    try:
+        config = json.loads(file.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        config = {}
+    changed = register_plugin(config, root)
+    if changed:
+        with NamedTemporaryFile(dir=file.parent, delete=False) as temp:
+            path = Path(temp.name)
+        try:
+            path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+            os.replace(path, file)
+        finally:
+            path.unlink(missing_ok=True)
+
+print(f"Registered {root.name} in {file}" if changed else f"Plugin registration is current in {file}")
+'@ | & $python -I -B -X utf8 - $pluginsPath $PSScriptRoot
+if ($LASTEXITCODE) { throw 'Plugin registration failed. See plugins.json diagnostics above.' }

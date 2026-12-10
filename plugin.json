@@ -1,0 +1,13 @@
+{
+  "name": "codex-worker",
+  "displayName": "Gemini Codex MCP",
+  "description": "在 Antigravity 中由 Gemini 主控调度本机 Codex CLI / Desktop 协作开发、代码审查、Git 工作树并行与 GPT 实时额度监控面板。",
+  "version": "0.4.0",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/Vec0w0/gemini-codex-mcp",
+  "suggestedPrompts": [
+    "打开 GPT 实时额度监控面板并查看当前可用模型与推理档位",
+    "用只读模式让 Codex 审阅当前项目的架构改动方案",
+    "对当前仓库未提交改动发起跨模型代码审查并附上 Codex 对话链接"
+  ]
+}

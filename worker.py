@@ -1,20 +1,26 @@
 """Antigravity stdio MCP tools for local Codex projects on Windows."""
 
 import asyncio
+import atexit
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
+from datetime import UTC, date, datetime
 import errno
 import hashlib
 import json
+import math
 import msvcrt
 import os
 from pathlib import Path
+from queue import Queue
 import re
 import shutil
 import sqlite3
 import subprocess
-from typing import Literal
+import threading
+import time
+from typing import Any, Literal
 from urllib.parse import quote
 from uuid import UUID
 
@@ -28,7 +34,16 @@ PROJECTS_FILE = Path(os.environ.get("CODEX_WORKER_PROJECTS_FILE")
                      or Path.home() / ".gemini/config/codex_worker_projects.json").absolute()
 _CACHED_CLI: Path | None = None
 TURN_TIMEOUT = 1800
-Effort = Literal["low", "medium", "high", "xhigh"]
+RPC_TIMEOUT = 15
+MODEL_LIST_TIMEOUT = 30
+MESSAGE_LIMIT = 16 * 1024 * 1024
+PATCH_LIMIT = 65536
+INIT_PARAMS = {"clientInfo": {"name": "Codex Desktop", "version": "1.0.0"},
+               "capabilities": {"experimentalApi": True}}
+LIMIT_PARAMS = {"excludeResetCreditDetails": True}
+QUOTA_URI = "ui://codex-worker/quota.html"
+EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+Effort = Literal["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
 
 GUIDANCE = """你是 Gemini 主控委派的本机 Codex 子智能体。请遵守项目 AGENTS.md 和用户权限。
 只在本轮指定的实际工作目录内工作，遵守本轮只读或可写权限。仅处理本地事务。
@@ -39,7 +54,10 @@ server = FastMCP("codex_worker", instructions=(
     "先用 list_projects 和 list_sessions 找到项目与原会话。用 start_task 派发项目名、"
     "方案、验收条件和允许的改动范围。复杂任务先 read_only=True 对齐方案，经用户授权后"
     "用 continue_task(read_only=False) 同会话实施。按难度选择 reasoning_effort。"
-    "Git 项目的独立任务可用不同 worktree 并行。检查实际答复和验证结果。"
+    "用 open_codex_quota 打开实时额度面板，get_quota 查询额度，list_models 查询可用模型。"
+    "用 review_changes 在只读会话中进行原生代码审查，可指定审查模型。"
+    "Git 项目可用 worktree 并行，用 list_worktrees、diff_worktree 检查后按授权 cleanup_worktree。"
+    "检查实际答复和验证结果，有 quota 时一并汇报 quota.summary_line。"
     "每次汇报会话时，把 desktop_project_url 和 desktop_chat_url 原样做成"
     "「在 Codex 打开项目」和「在 Codex 打开本次对话」两个 Markdown 链接发给用户。"
 ))
@@ -117,7 +135,7 @@ def desktop_links(project: Path, session_id: str) -> dict[str, str]:
 
 @contextmanager
 def database():
-    STATE.mkdir(parents=True, exist_ok=True)
+    plain_path(STATE).mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(STATE / "sessions.sqlite3", timeout=15)) as db, db:
         def compare(left, right):
             a, b = left.casefold(), right.casefold()
@@ -133,7 +151,8 @@ def database():
         columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
         additions = {"title": "TEXT NOT NULL DEFAULT ''", "updated_utc": "TEXT NOT NULL DEFAULT ''",
                      "turns": "INTEGER NOT NULL DEFAULT 1", "workdir": "TEXT NOT NULL DEFAULT ''",
-                     "registered_root": "TEXT NOT NULL DEFAULT ''"}
+                     "registered_root": "TEXT NOT NULL DEFAULT ''",
+                     "worktree_removed": "INTEGER NOT NULL DEFAULT 0"}
         for name, definition in additions.items():
             if name not in columns:
                 db.execute(f"ALTER TABLE sessions ADD COLUMN {name} {definition}")
@@ -146,6 +165,26 @@ def database():
         yield db
 
 
+@contextmanager
+def session_reader():
+    path = plain_path(STATE / "sessions.sqlite3")
+    if not path.is_file():
+        yield None
+        return
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.row_factory = sqlite3.Row
+        yield db if db.execute("SELECT 1 FROM sqlite_master WHERE name='sessions'").fetchone() else None
+
+
+def saved_session(session_id):
+    with session_reader() as db:
+        row = db.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone() if db else None
+    if row is None:
+        return None
+    # Resume must be able to read a pre-migration database before quota preflight.
+    return {"registered_root": "", "workdir": "", "title": "", "worktree_removed": 0, **dict(row)}
+
+
 def path_key(path: Path) -> str:
     return hashlib.sha256(os.fsencode(str(path).casefold())).hexdigest()
 
@@ -155,31 +194,35 @@ class LockBusy(ValueError):
 
 
 @contextmanager
-def project_lock(project: Path, *, metadata: bool = False):
-    STATE.mkdir(parents=True, exist_ok=True)
-    key = ("git-" if metadata else "") + path_key(project)
-    with (STATE / (key + ".lock")).open("a+b") as lock:
+def byte_lock(lock, metadata=False):
+    lock.seek(0)
+    try:
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if metadata else msvcrt.LK_NBLCK, 1)
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            raise
+        raise LockBusy("这个项目工作目录已有任务在执行，请等该任务返回。") from exc
+    try:
+        yield
+    finally:
         lock.seek(0)
-        try:
-            # Git metadata is shared briefly during setup. Execution locks fail fast.
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK if metadata else msvcrt.LK_NBLCK, 1)
-        except OSError as exc:
-            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                raise
-            raise LockBusy("这个项目工作目录已有任务在执行，请等该任务返回。") from exc
-        try:
-            yield
-        finally:
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+@contextmanager
+def project_lock(project: Path, *, metadata: bool = False):
+    plain_path(STATE).mkdir(parents=True, exist_ok=True)
+    key = ("git-" if metadata else "") + path_key(project)
+    with (STATE / (key + ".lock")).open("a+b") as lock, byte_lock(lock, metadata):
+        yield
 
 
 def is_locked(path: Path) -> bool:
-    if not (STATE / (path_key(path) + ".lock")).exists():
-        return False
     try:
-        with project_lock(path):
+        with (STATE / (path_key(path) + ".lock")).open("r+b") as lock, byte_lock(lock):
             return False
+    except FileNotFoundError:
+        return False
     except LockBusy:
         return True
 
@@ -212,9 +255,13 @@ def resolve_codex_cli() -> Path:
     raise ValueError("未找到原生 codex.exe，请检查 PATH、Codex 桌面版或 CODEX_WORKER_CLI。")
 
 
+def git_command(directory: Path, *args: str):
+    return ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+            "-c", "core.hooksPath=NUL", "-C", str(directory), *args]
+
+
 def git(directory: Path, *args: str, check=True) -> subprocess.CompletedProcess:
-    result = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
-                             "-c", "core.hooksPath=NUL", "-C", str(directory), *args],
+    result = subprocess.run(git_command(directory, *args),
                             capture_output=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
     if check and result.returncode:
         raise ValueError("Git 操作失败：" + result.stderr.decode("utf-8", "replace").strip())
@@ -235,15 +282,40 @@ def worktree_parent(base: Path) -> Path:
     return STATE / "worktrees" / path_key(base)[:16]
 
 
+def repo_common(base):
+    if git_path(base, "--show-toplevel") != base:
+        raise ValueError("worktree 的基础目录须为 Git 仓库根目录。")
+    return git_path(base, "--git-common-dir")
+
+
+def worktree_members(base):
+    records = git(base, "worktree", "list", "--porcelain", "-z").stdout.split(b"\0")
+    return {Path(item[9:].decode("utf-8")) for item in records if item.startswith(b"worktree ")}
+
+
+def owned_worktree(base, name, common, members=None):
+    """Check membership while the caller holds the common metadata lock."""
+    validate_worktree(name)
+    path = plain_path(worktree_parent(base) / name)
+    if not path.is_dir():
+        raise ValueError("指定的工作树不存在。创建工作树需要可写的新任务。")
+    if members is None:
+        members = worktree_members(base)
+    if (path not in members or git_path(path, "--show-toplevel") != path
+            or git_path(path, "--git-common-dir") != common
+            or git(path, "symbolic-ref", "-q", "HEAD", check=False).stdout.rstrip()
+            != ("refs/heads/codex/" + name).encode("ascii")):
+        raise ValueError("工作树路径、所属仓库或当前分支与任务不匹配。")
+    return path
+
+
 def prepare_worktree(base: Path, name: str, *, create: bool) -> Path:
     validate_worktree(name)
     path = plain_path(worktree_parent(base) / name)
     if not path.is_dir() and not create:
         raise ValueError("指定的工作树不存在。创建工作树需要可写的新任务。")
-    if git_path(base, "--show-toplevel") != base:
-        raise ValueError("worktree 的基础目录须为 Git 仓库根目录。")
+    common = repo_common(base)
     git(base, "rev-parse", "--verify", "HEAD")
-    common = git_path(base, "--git-common-dir")
     branch = "codex/" + name
     with project_lock(common, metadata=True):
         plain_path(path)
@@ -256,14 +328,7 @@ def prepare_worktree(base: Path, name: str, *, create: bool) -> Path:
                 raise ValueError("无法核对 Git 分支。")
             args = ["-b", branch, str(path), "HEAD"] if status.returncode else [str(path), branch]
             git(base, "worktree", "add", *args)
-        registered = git(base, "worktree", "list", "--porcelain", "-z").stdout.split(b"\0")
-        members = {Path(item[9:].decode("utf-8")) for item in registered if item.startswith(b"worktree ")}
-        if (path not in members or git_path(path, "--show-toplevel") != path
-                or git_path(path, "--git-common-dir") != common
-                or git(path, "symbolic-ref", "-q", "HEAD", check=False).stdout.rstrip()
-                != ("refs/heads/" + branch).encode("ascii")):
-            raise ValueError("工作树路径、所属仓库或当前分支与任务不匹配。")
-    return path
+        return owned_worktree(base, name, common)
 
 
 def dirty_paths(directory: Path) -> set[str] | None:
@@ -281,17 +346,172 @@ def dirty_paths(directory: Path) -> set[str] | None:
         return None
 
 
+def git_head(directory):
+    return git(directory, "rev-parse", "--verify", "HEAD").stdout.decode("ascii").strip()
+
+
+def divergence(path, base_head, head):
+    behind, ahead = git(path, "rev-list", "--left-right", "--count", f"{base_head}...{head}").stdout.split()
+    return int(behind), int(ahead)
+
+
+@server.tool()
+def list_worktrees(project: str) -> list[dict]:
+    """列出该项目下归属校验通过的工作树及其相对基础项目 HEAD 的状态。"""
+    _, base, _ = resolve_project(project, must_exist=True)
+    common = repo_common(base)
+    parent = worktree_parent(base)
+    records = []
+    with project_lock(common, metadata=True):
+        members = worktree_members(base)
+        base_head = git_head(base)
+        for member in sorted(members):
+            if member.parent != parent:
+                continue
+            try:
+                path = owned_worktree(base, member.name, common, members)
+            except ValueError:
+                continue
+            head = git_head(path)
+            behind, ahead = divergence(path, base_head, head)
+            changes = dirty_paths(path)
+            records.append({"worktree": path.name, "path": str(path), "branch": "codex/" + path.name,
+                            "head": head, "dirty": None if changes is None else bool(changes),
+                            "locked": is_locked(path), "ahead": ahead, "behind": behind})
+    return records
+
+
+def read_patch(directory, commands):
+    # Only pipe stdout. A noisy Git warning must never block patch generation.
+    data = bytearray()
+    truncated = False
+    for args in commands:
+        with subprocess.Popen(git_command(directory, *args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW) as proc:
+            try:
+                while chunk := proc.stdout.read1(min(8192, PATCH_LIMIT + 1 - len(data))):
+                    data.extend(chunk)
+                    if len(data) > PATCH_LIMIT:
+                        truncated = True
+                        break
+                if not truncated:
+                    code = proc.wait(timeout=60)
+                    if code != 0 and not (code == 1 and "--no-index" in args):
+                        raise ValueError(f"Git 无法生成工作树补丁，退出码 {code}。")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        if truncated:
+            break
+    # Invalid bytes in file contents may expand when replaced with U+FFFD.
+    encoded = data.decode("utf-8", "replace").encode("utf-8")
+    return encoded[:PATCH_LIMIT].decode("utf-8", "ignore"), truncated or len(encoded) > PATCH_LIMIT
+
+
+@server.tool()
+def diff_worktree(project: str, worktree: str, stat_only: bool = False) -> dict[str, Any]:
+    """汇总自分叉点起已提交、已暂存、未暂存、未跟踪文件，并按层返回最多 64 KiB 的补丁。"""
+    _, base, _ = resolve_project(project, must_exist=True)
+    common = repo_common(base)
+    with project_lock(common, metadata=True):
+        path = owned_worktree(base, worktree, common)
+        head = git_head(path)
+        fork = git(path, "merge-base", git_head(base), head).stdout.decode("ascii").strip()
+        flags = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color"]
+        files = set()
+        counts = {}
+        commands = []
+        for layer, revisions in (("committed", [fork, head]), ("staged", ["--cached", head]), ("unstaged", [])):
+            names = git(path, *flags, "--name-only", "-z", *revisions, "--").stdout
+            paths = [p.decode("utf-8") for p in names.split(b"\0") if p]
+            files.update(paths)
+            counts[layer] = len(paths)
+            if paths:
+                commands.append([*flags, *revisions, "--"])
+        others = git(path, "ls-files", "--others", "--exclude-standard", "-z").stdout
+        untracked = [p.decode("utf-8") for p in others.split(b"\0") if p]
+        files.update(untracked)
+        counts["untracked"] = len(untracked)
+        if not stat_only:
+            # A nested repository is one untracked directory, not a tree to traverse.
+            commands.extend([*flags, "--no-index", "--", "/dev/null", p] for p in untracked
+                            if not (path / p).is_dir())
+        patch, truncated = ("", False) if stat_only else read_patch(path, commands)
+    return {"worktree": worktree, "path": str(path), "head": head, "changed_files": sorted(files),
+            "stat": counts, "patch": patch, "truncated": truncated}
+
+
+@server.tool()
+def cleanup_worktree(project: str, worktree: str, force: bool = False,
+                     delete_branch: bool = False) -> dict[str, Any]:
+    """移除受管工作树并停用其旧会话。默认保留分支，拒绝未保存改动和领先提交。"""
+    _, base, _ = resolve_project(project, must_exist=True)
+    validate_worktree(worktree)
+    path = plain_path(worktree_parent(base) / worktree)
+    common = repo_common(base)
+    branch = "codex/" + worktree
+    deleted, branch_error = False, None
+    with project_lock(path), project_lock(common, metadata=True):
+        owned_worktree(base, worktree, common)
+        if not force:
+            changes = dirty_paths(path)
+            if changes is None or changes:
+                raise ValueError("工作树有未提交改动或状态未知，无法安全清理。")
+            if divergence(path, git_head(base), git_head(path))[1] > 0:
+                raise ValueError("工作树有领先于基础项目的提交，无法安全清理。")
+        with database() as db:
+            git(base, "worktree", "remove", *(["--force"] if force else []), "--", str(path))
+            marked = db.execute("UPDATE sessions SET worktree_removed=1 WHERE workdir=? COLLATE CASEFOLD",
+                                (str(path),)).rowcount
+        if delete_branch:
+            try:
+                git(base, "branch", "-D" if force else "-d", "--", branch)
+                deleted = True
+            except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                branch_error = str(exc)
+    with suppress(OSError):
+        (STATE / (path_key(path) + ".lock")).unlink(missing_ok=True)
+    return {"worktree": worktree, "path": str(path), "removed": True, "sessions_marked": marked,
+            "branch": branch, "branch_deleted": deleted, "branch_error": branch_error}
+
+
 def validate_turn(instruction: str, reasoning_effort: Effort | None, model: str | None):
     if not instruction.strip() or len(instruction) > 100_000:
         raise ValueError("请输入 1 到 100000 字符的任务指令。")
-    if reasoning_effort is not None and reasoning_effort not in ("low", "medium", "high", "xhigh"):
-        raise ValueError("reasoning_effort 须为 low、medium、high 或 xhigh。")
+    if reasoning_effort is not None and reasoning_effort not in EFFORTS:
+        raise ValueError(f"reasoning_effort 须为 {'、'.join(EFFORTS)} 之一。")
     if model is not None and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", model):
         raise ValueError("model 须为 1 到 64 位字母、数字、点、下划线或横线。")
 
 
 class RpcError(Exception):
     """The server rejected a JSON-RPC request."""
+
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
+
+
+class QuotaExhausted(RuntimeError):
+    """The task cannot start on the current ordinary account quota."""
+
+
+def launch_app_server(cli, cwd):
+    args = [str(cli), "--disable", "apps", "--disable", "respect_system_proxy",
+            "-c", "sandbox_workspace_write.network_access=false", "app-server", "--stdio"]
+    return subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def kill_tree(proc):
+    if proc.poll() is None:
+        with suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(["taskkill.exe", "/F", "/T", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+        with suppress(OSError):
+            proc.kill()
+        with suppress(OSError, subprocess.TimeoutExpired):
+            proc.wait(timeout=5)
 
 
 def write_message(stream, message):
@@ -322,6 +542,401 @@ def read_tail(stream, tail: bytearray):
     return conflict
 
 
+class ControlConnection:
+    """One stdio generation. Each blocking pipe has exactly one daemon owner."""
+
+    def __init__(self, cli):
+        plain_path(STATE).mkdir(parents=True, exist_ok=True)
+        self.cli = cli
+        self.proc = launch_app_server(cli, plain_path(STATE))
+        self.outbox = Queue()
+        self.guard = threading.Lock()
+        self.closed = False
+        self.next_id = 0
+        self.pending = {}
+        self.threads = []
+        for target in (self._write, self._stderr, self._read):
+            thread = threading.Thread(target=target, name=f"codex-control-{target.__name__}", daemon=True)
+            self.threads.append(thread)
+            thread.start()
+
+    @staticmethod
+    def _deliver(waiter, result=None, error=None):
+        loop, future = waiter
+
+        def finish():
+            if not future.done():
+                if error is None:
+                    future.set_result(result)
+                else:
+                    future.set_exception(error)
+
+        with suppress(RuntimeError):  # The requesting event loop may already have shut down.
+            loop.call_soon_threadsafe(finish)
+
+    def close(self, reason="额度查询连接已关闭。"):
+        with self.guard:
+            if self.closed:
+                return
+            self.closed = True
+            for waiter in self.pending.values():
+                self._deliver(waiter, error=ConnectionError(reason))
+            self.pending.clear()
+            # Kill while stdin is still open and the parent PID still owns its children.
+            try:
+                kill_tree(self.proc)
+            finally:
+                self.outbox.put(None)
+
+    def _write(self):
+        try:
+            with self.proc.stdin as stream:
+                while (message := self.outbox.get()) is not None:
+                    write_message(stream, message)
+        except (ValueError, OSError):
+            self.close("app-server 的 stdin 已断开。")
+
+    def _stderr(self):
+        try:
+            with self.proc.stderr as stream:
+                read_tail(stream, bytearray())
+        except (ValueError, OSError):
+            self.close("app-server 的 stderr 已断开。")
+
+    def _read(self):
+        try:
+            with self.proc.stdout as stream:
+                while line := stream.readline(MESSAGE_LIMIT + 1):
+                    if len(line) > MESSAGE_LIMIT:
+                        break
+                    msg = json.loads(line)
+                    if "method" in msg:
+                        if "id" in msg:
+                            self.outbox.put({"id": msg["id"], **server_response(msg["method"])})
+                        continue
+                    with self.guard:
+                        waiter = self.pending.pop(msg.get("id"), None)
+                    if waiter:
+                        if "error" in msg:
+                            error = msg["error"]
+                            self._deliver(waiter, error=RpcError(error.get("message") or "RPC 请求失败",
+                                                                 error.get("code")))
+                        elif "result" in msg:
+                            self._deliver(waiter, result=msg["result"])
+                        else:
+                            self._deliver(waiter, error=ConnectionError("app-server 返回了无效响应。"))
+                            break
+        except (TypeError, ValueError, AttributeError, OSError):
+            pass
+        finally:
+            self.close("app-server 的 stdout 已断开或响应无效。")
+
+    async def request(self, method, params):
+        loop = asyncio.get_running_loop()
+        with self.guard:
+            if self.closed or self.proc.poll() is not None:
+                raise ConnectionError("app-server 已退出。")
+            self.next_id += 1
+            request_id = self.next_id
+            future = loop.create_future()
+            self.pending[request_id] = (loop, future)
+            self.outbox.put({"id": request_id, "method": method, "params": params})
+        try:
+            async with asyncio.timeout(RPC_TIMEOUT):
+                return await future
+        finally:
+            with self.guard:
+                self.pending.pop(request_id, None)
+
+
+class ControlClient:
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.connection = None
+
+    def close(self):
+        connection, self.connection = self.connection, None
+        if connection is not None:
+            connection.close()
+
+    async def _connect(self):
+        cli = resolve_codex_cli()
+        conn = self.connection
+        if conn is None or conn.cli != cli or conn.closed or conn.proc.poll() is not None:
+            self.close()
+            conn = self.connection = ControlConnection(cli)
+            try:
+                await conn.request("initialize", INIT_PARAMS)
+                conn.outbox.put({"method": "initialized"})
+            except BaseException:
+                self.close()
+                raise
+        return conn
+
+    async def query(self, operation, *, timeout=None):
+        # Retrying the whole operation keeps a model cursor on its originating connection.
+        async with asyncio.timeout(timeout), self.lock:
+            for attempt in range(2):
+                try:
+                    conn = await self._connect()
+                    return await operation(conn)
+                except asyncio.CancelledError:
+                    self.close()
+                    raise
+                except (OSError, EOFError):
+                    # TimeoutError (including an expired RPC) is an OSError.
+                    self.close()
+                    if attempt:
+                        raise
+
+    async def request(self, method, params):
+        return await self.query(lambda conn: conn.request(method, params))
+
+
+_control = ControlClient()
+
+
+def close_control():
+    _control.close()
+
+
+async def aclose_control():
+    async with _control.lock:
+        close_control()
+
+
+atexit.register(close_control)
+
+
+def utc_stamp(epoch):
+    return datetime.fromtimestamp(epoch, UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def number(value):
+    if type(value) is int or (type(value) is float and math.isfinite(value)):
+        return value
+    return None
+
+
+def quota_window(raw, label, sampled):
+    if not isinstance(raw, dict) or not raw:
+        return None
+    used = number(raw.get("usedPercent"))
+    mins = number(raw.get("windowDurationMins"))
+    reset = number(raw.get("resetsAt"))
+    stamp = None
+    if reset is not None:
+        try:
+            stamp = utc_stamp(reset)
+        except (OSError, ValueError, OverflowError):
+            reset = None
+    if mins and mins > 0:
+        if mins % 1440 == 0:
+            label = f"{mins // 1440:g} 天窗口"
+        elif mins % 60 == 0:
+            label = f"{mins // 60:g} 小时窗口"
+        else:
+            label = f"{mins:g} 分钟窗口"
+    return {"label": label, "used_percent": used,
+            "remaining_percent": None if used is None else max(0, min(100, 100 - used)),
+            "window_mins": mins, "resets_at": reset,
+            "resets_in_seconds": None if reset is None else max(0, int(reset - sampled)), "resets_at_utc": stamp}
+
+
+class QuotaSnapshot:
+    """Keep the ordinary limit separate from per-model limit update notifications."""
+
+    def __init__(self):
+        self.main_id = "codex"
+        self.limits = {}
+        self.allowed = None
+        self.reset_credits_available = None
+        self.sampled = None
+
+    def load(self, response):
+        raw = response.get("rateLimits") or {}
+        self.main_id = raw.get("limitId") or "codex"
+        self.limits = {key: value for key, value in (response.get("rateLimitsByLimitId") or {}).items()
+                       if isinstance(value, dict) and value}
+        if raw:
+            self.limits[self.main_id] = {**self.limits.get(self.main_id, {}), **raw}
+        self.allowed = response.get("ordinaryUsageAllowed", self.limits.get(self.main_id, {}).get("ordinaryUsageAllowed"))
+        self.reset_credits_available = (response.get("rateLimitResetCredits") or {}).get("availableCount")
+        observed = self.limits or self.allowed is not None or self.reset_credits_available is not None
+        self.sampled = int(time.time()) if observed else None
+
+    def update(self, params):
+        raw = params.get("rateLimits")
+        if not isinstance(raw, dict) or not raw:
+            return
+        key = raw.get("limitId") or params.get("limitId") or self.main_id
+        self.limits[key] = raw
+        if "ordinaryUsageAllowed" in params:
+            self.allowed = params["ordinaryUsageAllowed"]
+        elif key == self.main_id and "ordinaryUsageAllowed" in raw:
+            self.allowed = raw["ordinaryUsageAllowed"]
+        self.sampled = int(time.time())
+
+    def render(self, account=None):
+        if self.sampled is None:
+            return None
+        account = account or {}
+        main = self.limits.get(self.main_id, {})
+        primary = quota_window(main.get("primary"), "主窗口", self.sampled)
+        secondary = quota_window(main.get("secondary"), "次窗口", self.sampled)
+        extras = []
+        for key, raw in self.limits.items():
+            if key != self.main_id:
+                extras.append({"limit_id": raw.get("limitId") or key, "limit_name": raw.get("limitName"),
+                               "model_slug": raw.get("normalModelSlug"),
+                               "primary_window": quota_window(raw.get("primary"), "主窗口", self.sampled),
+                               "secondary_window": quota_window(raw.get("secondary"), "次窗口", self.sampled)})
+        credits = main.get("credits") or {}
+        allowed = self.allowed
+        windows = [w for w in (primary, secondary) if w]
+        usage = [f"{w['label']}已用 {w['used_percent']:g}%" for w in windows if w["used_percent"] is not None]
+        summary = "，".join(usage) or "窗口用量未知"
+        warning = message = None
+        if allowed is False:
+            warning = "exhausted"
+            exhausted = [w for w in windows if w["used_percent"] is not None and w["used_percent"] >= 100]
+            resets = []
+            for w in exhausted or windows:
+                reset = (f"UTC {w['resets_at_utc']} 重置，倒计时 {w['resets_in_seconds']} 秒"
+                         if w["resets_at_utc"] is not None else "UTC 重置时刻及倒计时未知")
+                resets.append(f"{w['label']}（{reset}）")
+            message = "GPT 普通额度已耗尽：" + "；".join(resets or ["耗尽窗口、UTC 重置时刻及倒计时未知"]) + "。"
+            summary = f"普通额度已耗尽，{summary}"
+        elif any(w["used_percent"] is not None and w["used_percent"] >= 85 for w in windows):
+            warning = "high"
+            message = f"GPT 额度接近上限：{summary}。"
+        return {"fetched_at_utc": utc_stamp(self.sampled), "fetched_at_epoch": self.sampled,
+                "plan_type": main.get("planType") or account.get("planType"), "account_type": account.get("type"),
+                "workspace_name": account.get("workspaceName"), "ordinary_usage_allowed": allowed,
+                "rate_limit_reached_type": main.get("rateLimitReachedType"),
+                "spend_control_reached": main.get("spendControlReached"), "warning": warning,
+                "warning_message": message, "summary_line": summary, "primary_window": primary,
+                "secondary_window": secondary, "extra_limits": extras,
+                "credits": {"has_credits": credits.get("hasCredits"), "unlimited": credits.get("unlimited"),
+                            "balance": credits.get("balance"), "reset_credits_available": self.reset_credits_available},
+                "usage_summary": None, "daily_usage": [], "recent_sessions": []}
+
+
+def usage_fields(response):
+    summary = response.get("summary") or {}
+    keys = {"lifetime_tokens": "lifetimeTokens", "peak_daily_tokens": "peakDailyTokens",
+            "longest_running_turn_sec": "longestRunningTurnSec", "current_streak_days": "currentStreakDays",
+            "longest_streak_days": "longestStreakDays"}
+    totals = {name: number(summary.get(key)) for name, key in keys.items()}
+    daily = []
+    for entry in response.get("dailyUsageBuckets") or []:
+        start = entry.get("startDate") if isinstance(entry, dict) else None
+        if not isinstance(start, str):
+            continue
+        try:
+            day = date.fromisoformat(start)
+        except ValueError:
+            continue
+        daily.append((day, {"date": start, "tokens": number(entry.get("tokens"))}))
+    daily.sort(key=lambda b: b[0])
+    return totals if any(v is not None for v in totals.values()) else None, [entry for _, entry in daily[-14:]]
+
+
+def recent_sessions():
+    with session_reader() as db:
+        if db is None:
+            return []
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
+        updated = "updated_utc" if "updated_utc" in columns else "created_utc"
+        rows = [dict(row) for row in db.execute(f"SELECT * FROM sessions ORDER BY {updated} DESC, rowid DESC LIMIT 5")]
+    recent = []
+    for row in rows:
+        directory = Path(row.get("workdir") or row.get("registered_root") or PROJECTS / row["project"])
+        recent.append({"session_id": row["session_id"], "project": row["project"], "title": row.get("title", ""),
+                       "turns": row.get("turns", 1), "updated_utc": row.get(updated), "workdir": str(directory),
+                       "read_only": bool(row["read_only"]), "locked": is_locked(directory)})
+    return recent
+
+
+async def quota_data(include_usage):
+    snapshot = QuotaSnapshot()
+    snapshot.load(await _control.request("account/rateLimits/read", LIMIT_PARAMS))
+    # A successful empty read still has an observation time for the panel's unknown state.
+    if snapshot.sampled is None:
+        snapshot.sampled = int(time.time())
+    account = {}
+    with suppress(RpcError, OSError, EOFError, ValueError):
+        result = await _control.request("account/read", {"refreshToken": False})
+        source = result.get("account") if isinstance(result, dict) else None
+        if isinstance(source, dict):
+            account = {key: source.get(key) for key in ("type", "planType", "workspaceName")}
+    data = snapshot.render(account)
+    if include_usage:
+        with suppress(RpcError, OSError, EOFError, ValueError):
+            result = await _control.request("account/usage/read", None)
+            if isinstance(result, dict):
+                data["usage_summary"], data["daily_usage"] = usage_fields(result)
+        with suppress(sqlite3.Error, OSError):
+            data["recent_sessions"] = recent_sessions()
+    return data
+
+
+@server.resource(QUOTA_URI, name="GPT 实时额度监控", mime_type="text/html;profile=mcp-app",
+                 meta={"ui": {"prefersBorder": False}})
+def quota_resource() -> str:
+    return (HERE / "quota_app.html").read_text(encoding="utf-8")
+
+
+@server.tool(meta={"ui": {"resourceUri": QUOTA_URI, "visibility": ["model", "app"]},
+                   "com.google.antigravity/ui": {"entrypoints": [{"type": "aux_pane", "title": "GPT 实时额度"},
+                                                                  {"type": "global", "title": "GPT 实时额度"}]}})
+async def open_codex_quota(include_usage: bool = True) -> dict[str, Any]:
+    """打开 GPT 实时额度面板。"""
+    return await quota_data(include_usage)
+
+
+@server.tool(meta={"ui": {"resourceUri": QUOTA_URI, "visibility": ["model", "app"]}})
+async def get_quota(include_usage: bool = True) -> dict[str, Any]:
+    """读取当前额度、重置时间及可选的使用情况。"""
+    return await quota_data(include_usage)
+
+
+@server.tool(meta={"ui": {"visibility": ["app"]}})
+async def app_refresh_quota(include_usage: bool = True) -> dict[str, Any]:
+    """刷新面板上的额度快照。"""
+    return await quota_data(include_usage)
+
+
+@server.tool()
+async def list_models(include_hidden: bool = False) -> list[dict]:
+    """查询当前 CLI 的模型、默认推理强度和输入模态。"""
+    async def pages(conn):
+        models, cursors = {}, set()
+        cursor = None
+        while True:
+            page = await conn.request("model/list", {"cursor": cursor, "includeHidden": include_hidden})
+            for item in page["data"]:
+                model_id = item.get("id")
+                if not model_id or model_id in models or (item.get("hidden") and not include_hidden):
+                    continue
+                efforts = [entry["reasoningEffort"] for entry in item.get("supportedReasoningEfforts") or []
+                           if isinstance(entry, dict) and isinstance(entry.get("reasoningEffort"), str)]
+                models[model_id] = {"id": model_id, "display_name": item.get("displayName"),
+                                    "description": item.get("description"), "is_default": item.get("isDefault"),
+                                    "default_reasoning_effort": item.get("defaultReasoningEffort"),
+                                    "supported_reasoning_efforts": efforts,
+                                    "input_modalities": item.get("inputModalities") or [],
+                                    "hidden": bool(item.get("hidden"))}
+            cursor = page.get("nextCursor")
+            if not cursor or cursor in cursors:
+                return list(models.values())
+            cursors.add(cursor)
+            if conn.cli != resolve_codex_cli():
+                raise ConnectionError("模型目录查询期间 CLI 已切换。")
+
+    return await _control.query(pages, timeout=MODEL_LIST_TIMEOUT)
+
+
 class AppServerTurn:
     def __init__(self, proc, readers, writer, project, ctx):
         self.proc, self.readers, self.writer = proc, readers, writer
@@ -329,7 +944,8 @@ class AppServerTurn:
         self.step = self.request_id = 0
         self.thread_id = self.turn_id = None
         self.ended = self.completed = self.writer_conflict = False
-        self.error = self.last_message = self.final_message = ""
+        self.error = self.last_message = self.final_message = self.review_message = ""
+        self.quota = QuotaSnapshot()
         self.usage = None
         self.changed = {}
         self.commands = deque(maxlen=20)
@@ -370,6 +986,10 @@ class AppServerTurn:
                         self.changed[absolute.relative_to(self.project).as_posix()] = None
             if not fallback or len(self.changed) > previous:
                 await self.progress("文件修改已上报")
+        elif kind == "exitedReviewMode":
+            review = item.get("review")
+            if isinstance(review, str) and review.strip():
+                self.review_message = review.strip()
         elif kind == "agentMessage":
             text = item.get("text", "").strip()
             if text:
@@ -378,6 +998,9 @@ class AppServerTurn:
                     self.final_message = text
 
     async def notification(self, method, params):
+        if method == "account/rateLimits/updated":
+            self.quota.update(params)
+            return
         if method == "error":
             self.record_error((params.get("error") or {}).get("message") or params.get("message", ""))
             return
@@ -418,12 +1041,11 @@ class AppServerTurn:
 
     async def receive(self, request_id=None):
         loop = asyncio.get_running_loop()
-        limit = 16 * 1024 * 1024
         while not self.ended:
-            line = await loop.run_in_executor(self.readers, self.proc.stdout.readline, limit + 1)
+            line = await loop.run_in_executor(self.readers, self.proc.stdout.readline, MESSAGE_LIMIT + 1)
             if not line:
                 raise EOFError("app-server 已关闭 stdout。")
-            if len(line) > limit:
+            if len(line) > MESSAGE_LIMIT:
                 raise ValueError("Codex JSON 事件超过 16 MiB。")
             msg = json.loads(line)
             if "method" in msg:
@@ -433,7 +1055,7 @@ class AppServerTurn:
                     await self.notification(msg["method"], msg.get("params") or {})
             elif request_id is not None and msg.get("id") == request_id:
                 if "error" in msg:
-                    raise RpcError(msg["error"].get("message") or str(msg["error"]))
+                    raise RpcError(msg["error"].get("message") or str(msg["error"]), msg["error"].get("code"))
                 return msg["result"]
 
     async def request(self, method, params):
@@ -460,14 +1082,15 @@ class AppServerTurn:
 
 
 async def run_turn(name, base, source, project, instruction, read_only, session_id,
-                   title, reasoning_effort, model, ctx):
+                   title, reasoning_effort, model, ctx, review_target=None):
     with project_lock(project):
         if session_id:
             # Read the last successful mode under the same lock as its update.
-            with database() as db:
-                saved = db.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+            saved = saved_session(session_id)
             if saved is None:
                 raise ValueError("会话记录已移除。")
+            if saved["worktree_removed"]:
+                raise ValueError("原工作树已移除，无法续接这个会话。")
             if read_only is None:
                 read_only = bool(saved["read_only"])
         if resolve_project(name)[1:] != (base, source):
@@ -485,11 +1108,10 @@ async def run_turn(name, base, source, project, instruction, read_only, session_
         plain_path(project)
         if resolve_project(name, must_exist=True)[1:] != (base, source):
             raise ValueError("项目授权已撤销或改绑。")
-        args = [str(cli), "--disable", "apps", "--disable", "respect_system_proxy",
-                "-c", "sandbox_workspace_write.network_access=false", "app-server", "--stdio"]
+        if review_target is not None:
+            review_target = resolve_review_target(project, review_target)
         try:
-            proc = subprocess.Popen(args, cwd=project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+            proc = launch_app_server(cli, project)
         except OSError as exc:
             raise RuntimeError(f"Codex 启动失败，session_id={session_id or '尚未创建'}，changed_files=[]。{exc}") from exc
         failure = ""
@@ -499,14 +1121,28 @@ async def run_turn(name, base, source, project, instruction, read_only, session_
             stderr_job = readers.submit(read_tail, proc.stderr, tail)
             try:
                 async with asyncio.timeout(TURN_TIMEOUT):
-                    await rpc.request("initialize", {"clientInfo": {"name": "Codex Desktop", "version": "1.0.0"},
-                                                     "capabilities": {"experimentalApi": True}})
+                    await rpc.request("initialize", INIT_PARAMS)
                     await asyncio.wrap_future(rpc.send({"method": "initialized"}))
+                    try:
+                        rpc.quota.load(await rpc.request("account/rateLimits/read", LIMIT_PARAMS))
+                    except RpcError as exc:
+                        if exc.code != -32601:
+                            raise
+                    quota = rpc.quota.render()
+                    if quota and quota["ordinary_usage_allowed"] is False:
+                        raise QuotaExhausted(quota["warning_message"])
                     project_id = await rpc.desktop_project(name, base)
                     options = {"cwd": str(project), "sandbox": "read-only" if read_only else "workspace-write",
                                "approvalPolicy": "never", "developerInstructions": GUIDANCE}
                     if model:
                         options["model"] = model
+                    if review_target is not None and (model or reasoning_effort):
+                        config = {}
+                        if model:
+                            config["review_model"] = model
+                        if reasoning_effort:
+                            config["model_reasoning_effort"] = reasoning_effort
+                        options["config"] = config
                     if session_id is None:
                         result = await rpc.request("thread/start", {**options, "ephemeral": False,
                                                                    "projectId": project_id})
@@ -532,18 +1168,21 @@ async def run_turn(name, base, source, project, instruction, read_only, session_
                                 await rpc.request("thread/metadata/update", {"threadId": session_id,
                                                                             "projectId": project_id})
 
-                    if read_only:
-                        policy = {"type": "readOnly", "networkAccess": False}
-                    else:
-                        policy = {"type": "workspaceWrite", "writableRoots": [str(project)], "networkAccess": False}
-                    params = {"threadId": session_id, "cwd": str(project), "approvalPolicy": "never",
-                              "sandboxPolicy": policy, "input": [{"type": "text", "text": instruction}]}
-                    if reasoning_effort:
-                        params["effort"] = reasoning_effort
-                    if model:
-                        params["model"] = model
                     rpc.thread_id = session_id
-                    result = await rpc.request("turn/start", params)
+                    if review_target is not None:
+                        result = await rpc.request("review/start", {"threadId": session_id, "target": review_target})
+                    else:
+                        if read_only:
+                            policy = {"type": "readOnly", "networkAccess": False}
+                        else:
+                            policy = {"type": "workspaceWrite", "writableRoots": [str(project)], "networkAccess": False}
+                        params = {"threadId": session_id, "cwd": str(project), "approvalPolicy": "never",
+                                  "sandboxPolicy": policy, "input": [{"type": "text", "text": instruction}]}
+                        if reasoning_effort:
+                            params["effort"] = reasoning_effort
+                        if model:
+                            params["model"] = model
+                        result = await rpc.request("turn/start", params)
                     if not rpc.ended:
                         rpc.turn_id = (result.get("turn") or {}).get("id") or rpc.turn_id
                         await rpc.receive()
@@ -554,6 +1193,8 @@ async def run_turn(name, base, source, project, instruction, read_only, session_
                               "params": {"threadId": session_id, "turnId": rpc.turn_id}})
             except RpcError as exc:
                 rpc.record_error(str(exc))
+            except QuotaExhausted:
+                raise
             except Exception as exc:
                 failure = f"读取 Codex 结果失败：{exc}"
             finally:
@@ -563,13 +1204,11 @@ async def run_turn(name, base, source, project, instruction, read_only, session_
                 except subprocess.TimeoutExpired:
                     pass
                 finally:
-                    if proc.poll() is None:
-                        proc.kill()
-                        await asyncio.to_thread(proc.wait)
+                    await asyncio.to_thread(kill_tree, proc)
                 rpc.writer_conflict |= await asyncio.wrap_future(stderr_job)
 
         changed = rpc.changed
-        reply = rpc.final_message or rpc.last_message
+        reply = rpc.review_message or rpc.final_message or rpc.last_message
         if rpc.completed:
             failure = "" if reply else "Codex 没有返回正文。"
         else:
@@ -599,14 +1238,15 @@ async def run_turn(name, base, source, project, instruction, read_only, session_
         return {
             "session_id": session_id, "project": str(project), "workdir": str(project),
             "read_only": read_only, "turns": updated["turns"], "reply": reply, "changed_files": list(changed),
-            "commands_run": list(rpc.commands), "usage": rpc.usage, **desktop_links(project, session_id),
+            "commands_run": list(rpc.commands), "usage": rpc.usage, "quota": rpc.quota.render(),
+            **desktop_links(project, session_id),
         }
 
 
 @server.tool()
 async def start_task(project: str, instruction: str, read_only: bool = False, title: str | None = None,
                      reasoning_effort: Effort | None = None, model: str | None = None,
-                     worktree: str | None = None, ctx: Context | None = None) -> dict:
+                     worktree: str | None = None, ctx: Context | None = None) -> dict[str, Any]:
     """按短名委派新会话。可指定标题、模型、推理强度和独立 Git 工作树。只读任务要求目录已存在。"""
     validate_turn(instruction, reasoning_effort, model)
     name, base, source = resolve_project(project, must_exist=read_only or worktree is not None)
@@ -624,11 +1264,10 @@ async def start_task(project: str, instruction: str, read_only: bool = False, ti
 @server.tool()
 async def continue_task(session_id: str, instruction: str, read_only: bool | None = None,
                         reasoning_effort: Effort | None = None, model: str | None = None,
-                        ctx: Context | None = None) -> dict:
+                        ctx: Context | None = None) -> dict[str, Any]:
     """按编号续接原目录。默认沿用上次成功的权限，显式 read_only 可切换本轮权限。"""
     validate_turn(instruction, reasoning_effort, model)
-    with database() as db:
-        row = db.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+    row = saved_session(session_id)
     if row is None:
         raise ValueError("未知会话编号，请调用 list_sessions 查找本工具的会话。")
     name, base, source = resolve_project(row["project"])
@@ -642,6 +1281,56 @@ async def continue_task(session_id: str, instruction: str, read_only: bool | Non
         validate_worktree(directory.name)
     return await run_turn(name, base, source, directory, instruction, read_only, session_id,
                           row["title"], reasoning_effort, model, ctx)
+
+
+def resolve_review_target(directory, target):
+    kind = target["type"]
+    if kind == "custom":
+        return target
+    if git_path(directory, "--show-toplevel") != directory:
+        raise ValueError("审查目录必须是已授权的 Git 仓库顶层。")
+    if kind == "baseBranch":
+        branch = target["branch"]
+        checked = git(directory, "check-ref-format", "--branch", branch, check=False)
+        if checked.returncode or checked.stdout.decode("utf-8").rstrip("\r\n") != branch:
+            raise ValueError("无效的审查基准分支。")
+        refs = ([branch] if branch.startswith(("refs/heads/", "refs/remotes/")) else
+                ["refs/heads/" + branch, "refs/remotes/" + branch])
+        if not any(git(directory, "show-ref", "--verify", "--quiet", ref, check=False).returncode == 0 for ref in refs):
+            raise ValueError("审查基准分支不存在。")
+    elif kind == "commit":
+        oid = git(directory, "rev-parse", "--verify", "--end-of-options",
+                  target["sha"] + "^{commit}").stdout.decode("ascii").strip()
+        if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid):
+            raise ValueError("无法解析审查提交。")
+        return {"type": "commit", "sha": oid}
+    return target
+
+
+@server.tool()
+async def review_changes(project: str, target_type: Literal["uncommitted", "branch", "commit", "custom"] = "uncommitted",
+                         branch: str | None = None, commit_sha: str | None = None, instructions: str | None = None,
+                         title: str | None = None, reasoning_effort: Effort | None = None, model: str | None = None,
+                         worktree: str | None = None, ctx: Context | None = None) -> dict[str, Any]:
+    """在持久只读会话中审查工作区、基准分支、指定提交或自定义范围。"""
+    values = {"branch": branch, "commit": commit_sha, "custom": instructions}
+    if target_type not in ("uncommitted", *values):
+        raise ValueError("未知的审查目标类型。")
+    if any(value is not None for kind, value in values.items() if kind != target_type):
+        raise ValueError("审查参数与 target_type 不匹配。")
+    if target_type in values and not (values[target_type] or "").strip():
+        raise ValueError("所选审查目标需要非空的 branch、commit_sha 或 instructions 对应参数。")
+    targets = {"uncommitted": {"type": "uncommittedChanges"}, "branch": {"type": "baseBranch", "branch": branch},
+               "commit": {"type": "commit", "sha": commit_sha}, "custom": {"type": "custom", "instructions": instructions}}
+    validate_turn(instructions or "代码审查", reasoning_effort, model)
+    name, base, source = resolve_project(project, must_exist=True)
+    directory = base
+    if worktree is not None:
+        validate_worktree(worktree)
+        directory = plain_path(worktree_parent(base) / worktree)
+    title = (title or "代码审查").strip()[:80]
+    return await run_turn(name, base, source, directory, instructions, True, None, title, reasoning_effort,
+                          model, ctx, review_target=targets[target_type])
 
 
 @server.tool()
@@ -659,6 +1348,7 @@ def list_sessions(project: str | None = None, limit: int = 20) -> list[dict]:
         records = []
         for row in db.execute(sql + " ORDER BY rowid DESC LIMIT ?", [*params, limit]):
             record = dict(row)
+            record.pop("worktree_removed", None)
             registered = record.pop("registered_root")
             directory = Path(record["workdir"] or registered or PROJECTS / record["project"])
             records.append({**record, "read_only": bool(record["read_only"]), "workdir": str(directory),
