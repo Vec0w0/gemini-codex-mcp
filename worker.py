@@ -126,9 +126,13 @@ def resolve_project(name: str, must_exist: bool = False) -> tuple[str, Path, str
     return path.name, path, "managed"
 
 
+def desktop_project_url(project: Path) -> str:
+    return "codex://new?path=" + quote(str(project), safe="")
+
+
 def desktop_links(project: Path, session_id: str) -> dict[str, str]:
     return {
-        "desktop_project_url": "codex://new?path=" + quote(str(project), safe=""),
+        "desktop_project_url": desktop_project_url(project),
         "desktop_chat_url": f"codex://threads/{session_id}",
     }
 
@@ -152,7 +156,9 @@ def database():
         additions = {"title": "TEXT NOT NULL DEFAULT ''", "updated_utc": "TEXT NOT NULL DEFAULT ''",
                      "turns": "INTEGER NOT NULL DEFAULT 1", "workdir": "TEXT NOT NULL DEFAULT ''",
                      "registered_root": "TEXT NOT NULL DEFAULT ''",
-                     "worktree_removed": "INTEGER NOT NULL DEFAULT 0"}
+                     "worktree_removed": "INTEGER NOT NULL DEFAULT 0",
+                     "preferred_model": "TEXT NOT NULL DEFAULT ''", "preferred_effort": "TEXT NOT NULL DEFAULT ''",
+                     "forked_from": "TEXT NOT NULL DEFAULT ''"}
         for name, definition in additions.items():
             if name not in columns:
                 db.execute(f"ALTER TABLE sessions ADD COLUMN {name} {definition}")
@@ -162,6 +168,10 @@ def database():
             # Four-column databases could only contain managed projects.
             db.execute("UPDATE sessions SET workdir = ? || project", (os.path.join(PROJECTS, ""),))
         db.execute("CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project COLLATE CASEFOLD)")
+        db.execute("""CREATE TABLE IF NOT EXISTS session_prefs (
+            session_id TEXT PRIMARY KEY, model TEXT NOT NULL DEFAULT '', reasoning_effort TEXT NOT NULL DEFAULT '',
+            updated_utc TEXT DEFAULT CURRENT_TIMESTAMP
+        )""")
         yield db
 
 
@@ -176,13 +186,103 @@ def session_reader():
         yield db if db.execute("SELECT 1 FROM sqlite_master WHERE name='sessions'").fetchone() else None
 
 
+def session_preferences(db, session_ids):
+    if not db or not session_ids or not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_prefs'").fetchone():
+        return {}
+    placeholders = ",".join("?" for _ in session_ids)
+    rows = db.execute(f"SELECT * FROM session_prefs WHERE session_id IN ({placeholders})", tuple(session_ids))
+    return {row["session_id"]: dict(row) for row in rows}
+
+
+def preferred_settings(record, prefs):
+    return (prefs.get("model") or record.get("preferred_model") or "",
+            prefs.get("reasoning_effort") or record.get("preferred_effort") or "")
+
+
+def local_session(db, uid):
+    row = db.execute("SELECT * FROM sessions WHERE session_id=?", (uid,)).fetchone() if db else None
+    prefs = session_preferences(db, [uid]).get(uid, {})
+    record = dict(row) if row else {}
+    model, effort = preferred_settings(record, prefs)
+    # A Desktop-only thread can have preferences without a worker project or permissions.
+    return {**record, "preferred_model": model, "preferred_effort": effort}
+
+
 def saved_session(session_id):
     with session_reader() as db:
-        row = db.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone() if db else None
-    if row is None:
+        record = local_session(db, session_id)
+    if "project" not in record:
         return None
     # Resume must be able to read a pre-migration database before quota preflight.
-    return {"registered_root": "", "workdir": "", "title": "", "worktree_removed": 0, **dict(row)}
+    return {"registered_root": "", "workdir": "", "title": "", "worktree_removed": 0, "forked_from": "", **record}
+
+
+def desktop_db_path() -> Path | None:
+    configured = os.environ.get("CODEX_WORKER_DESKTOP_DB")
+    if configured == "none":
+        return None
+    path = Path(configured) if configured is not None else Path.home() / ".codex/state_5.sqlite"
+    return path.absolute() if path.is_file() else None
+
+
+@contextmanager
+def desktop_reader():
+    db = None
+    with suppress(sqlite3.Error, OSError):
+        path = desktop_db_path()
+        if path:
+            db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
+            db.row_factory = sqlite3.Row
+    try:
+        yield db
+    finally:
+        if db is not None:
+            db.close()
+
+
+def desktop_rows(db, query, params=()):
+    if db is not None:
+        # Desktop schema versions and table availability are independent of the worker.
+        with suppress(sqlite3.Error):
+            return [dict(row) for row in db.execute(query, params)]
+    return []
+
+
+def desktop_threads(db, session_ids=None):
+    columns = {row["name"] for row in desktop_rows(db, "PRAGMA table_info(threads)")}
+    if "id" not in columns:
+        return []
+    fields = [key for key in ("id", "project_id", "title", "cwd", "model", "reasoning_effort", "tokens_used",
+                              "updated_at_ms", "updated_at", "forked_from_id") if key in columns]
+    query = "SELECT " + ", ".join(fields) + " FROM threads"
+    if session_ids is not None:
+        if not session_ids:
+            return []
+        placeholders = ",".join("?" for _ in session_ids)
+        return desktop_rows(db, query + f" WHERE id IN ({placeholders})", tuple(session_ids))
+    archived = "COALESCE(archived, 0)" if "archived" in columns else "0"
+    pinned = "COALESCE(is_pinned, 0)" if "is_pinned" in columns else "0"
+    source = "source" if "source" in columns else "NULL"
+    if {"updated_at_ms", "updated_at"} <= columns:
+        updated = "COALESCE(NULLIF(updated_at_ms, 0), updated_at * 1000)"
+    else:
+        updated = next((key for key in ("updated_at_ms", "updated_at") if key in columns), "id")
+    return desktop_rows(db, query + f" WHERE {archived}=0 AND ({source}='vscode' OR {pinned}!=0)"
+                                    f" ORDER BY {updated} DESC, id LIMIT 60")
+
+
+def desktop_thread(uid):
+    with desktop_reader() as db:
+        return next(iter(desktop_threads(db, [uid])), {})
+
+
+def desktop_path(value):
+    if not value:
+        return None
+    if value.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + value[8:])
+    return Path(value.removeprefix("\\\\?\\"))
 
 
 def path_key(path: Path) -> str:
@@ -478,10 +578,48 @@ def cleanup_worktree(project: str, worktree: str, force: bool = False,
 def validate_turn(instruction: str, reasoning_effort: Effort | None, model: str | None):
     if not instruction.strip() or len(instruction) > 100_000:
         raise ValueError("请输入 1 到 100000 字符的任务指令。")
+    validate_settings(reasoning_effort, model)
+
+
+def validate_settings(reasoning_effort, model):
     if reasoning_effort is not None and reasoning_effort not in EFFORTS:
         raise ValueError(f"reasoning_effort 须为 {'、'.join(EFFORTS)} 之一。")
     if model is not None and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", model):
         raise ValueError("model 须为 1 到 64 位字母、数字、点、下划线或横线。")
+
+
+def store_session_settings(db, uid, model, effort):
+    current = local_session(db, uid)
+    if "project" not in current and not desktop_thread(uid):
+        raise ValueError("未知会话编号。")
+    if model is None:
+        model = current["preferred_model"]
+    if effort is None:
+        effort = current["preferred_effort"]
+    db.execute("""INSERT INTO session_prefs(session_id, model, reasoning_effort) VALUES (?, ?, ?)
+                  ON CONFLICT(session_id) DO UPDATE SET model=excluded.model,
+                  reasoning_effort=excluded.reasoning_effort, updated_utc=CURRENT_TIMESTAMP""", (uid, model, effort))
+    db.execute("UPDATE sessions SET preferred_model=?, preferred_effort=? WHERE session_id=?", (model, effort, uid))
+    return {"session_id": uid, "model": model or None, "reasoning_effort": effort or None}
+
+
+@server.tool()
+def set_session_model(session_id: str, model: str | None = None,
+                      reasoning_effort: Effort | Literal[""] | None = None) -> dict[str, Any]:
+    """设置会话的模型或推理档位。省略的项保留原值，空字符串清空对应偏好。"""
+    uid = str(UUID(session_id))
+    if model is None and reasoning_effort is None:
+        raise ValueError("请至少指定 model 或 reasoning_effort。")
+    validate_settings(reasoning_effort or None, model or None)
+    with database() as db:
+        return store_session_settings(db, uid, model, reasoning_effort)
+
+
+@server.tool(meta={"ui": {"visibility": ["app"]}})
+def app_set_session_model(session_id: str, model: str | None = None,
+                          reasoning_effort: Effort | Literal[""] | None = None) -> dict[str, Any]:
+    """保存面板所选的会话模型与推理档位。"""
+    return set_session_model(session_id, model, reasoning_effort)
 
 
 class RpcError(Exception):
@@ -794,8 +932,9 @@ class QuotaSnapshot:
         credits = main.get("credits") or {}
         allowed = self.allowed
         windows = [w for w in (primary, secondary) if w]
-        usage = [f"{w['label']}已用 {w['used_percent']:g}%" for w in windows if w["used_percent"] is not None]
-        summary = "，".join(usage) or "窗口用量未知"
+        remaining = [f"{w['label']}剩余 {w['remaining_percent']:g}%" for w in windows
+                     if w["remaining_percent"] is not None]
+        summary = "，".join(remaining) or "窗口剩余额度未知"
         warning = message = None
         if allowed is False:
             warning = "exhausted"
@@ -809,7 +948,7 @@ class QuotaSnapshot:
             summary = f"普通额度已耗尽，{summary}"
         elif any(w["used_percent"] is not None and w["used_percent"] >= 85 for w in windows):
             warning = "high"
-            message = f"GPT 额度接近上限：{summary}。"
+            message = f"GPT 剩余额度偏低：{summary}。"
         return {"fetched_at_utc": utc_stamp(self.sampled), "fetched_at_epoch": self.sampled,
                 "plan_type": main.get("planType") or account.get("planType"), "account_type": account.get("type"),
                 "workspace_name": account.get("workspaceName"), "ordinary_usage_allowed": allowed,
@@ -842,20 +981,113 @@ def usage_fields(response):
     return totals if any(v is not None for v in totals.values()) else None, [entry for _, entry in daily[-14:]]
 
 
-def recent_sessions():
-    with session_reader() as db:
-        if db is None:
-            return []
-        columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
-        updated = "updated_utc" if "updated_utc" in columns else "created_utc"
-        rows = [dict(row) for row in db.execute(f"SELECT * FROM sessions ORDER BY {updated} DESC, rowid DESC LIMIT 5")]
+def recent_worker_rows(db, limit):
+    if db is None:
+        return []
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
+    updated = "updated_utc" if "updated_utc" in columns else "created_utc"
+    return [dict(row) for row in db.execute(f"SELECT * FROM sessions ORDER BY {updated} DESC, rowid DESC LIMIT ?",
+                                            (limit,))]
+
+
+def recent_sessions(rows=None):
+    if rows is None:
+        with session_reader() as db:
+            rows = recent_worker_rows(db, 5)
     recent = []
     for row in rows:
         directory = Path(row.get("workdir") or row.get("registered_root") or PROJECTS / row["project"])
         recent.append({"session_id": row["session_id"], "project": row["project"], "title": row.get("title", ""),
-                       "turns": row.get("turns", 1), "updated_utc": row.get(updated), "workdir": str(directory),
+                       "turns": row.get("turns", 1), "updated_utc": row.get("updated_utc") or row.get("created_utc", ""),
+                       "workdir": str(directory),
                        "read_only": bool(row["read_only"]), "locked": is_locked(directory)})
     return recent
+
+
+def desktop_updated_utc(row):
+    millis = row.get("updated_at_ms")
+    value = millis / 1000 if number(millis) else row.get("updated_at")
+    if number(value) is not None:
+        with suppress(OSError, ValueError, OverflowError):
+            return datetime.fromtimestamp(value, UTC).isoformat().replace("+00:00", "Z")
+    return value if isinstance(value, str) else ""
+
+
+def activity_order(stamp):
+    # SQLite CURRENT_TIMESTAMP and Desktop's UTC timestamps use different separators.
+    return (stamp or "").replace(" ", "T").removesuffix("Z")
+
+
+def dashboard_sessions():
+    with desktop_reader() as desktop:
+        visible = desktop_threads(desktop)
+        threads = {row["id"]: row for row in visible}
+        names = {row["id"]: row["name"] for row in desktop_rows(desktop, "SELECT id, name FROM projects")}
+        roots = [(row["project_id"], desktop_path(row["path"])) for row in
+                 desktop_rows(desktop, "SELECT project_id, path FROM project_roots WHERE path != '' ORDER BY path")]
+        workers, prefs = [], {}
+        with suppress(sqlite3.Error, OSError), session_reader() as db:
+            workers = recent_worker_rows(db, 60)
+            worker_ids = {row["session_id"] for row in workers}
+            prefs = session_preferences(db, worker_ids | threads.keys())
+            # Also enrich known worker sessions whose Desktop source is not visible in the panel.
+            threads.update((row["id"], row) for row in desktop_threads(desktop, worker_ids - threads.keys()))
+
+    recent = recent_sessions(workers)
+    sessions, known_paths, project_paths = {}, {}, {}
+    for row, summary in zip(workers, recent):
+        uid = row["session_id"]
+        root = Path(row.get("registered_root") or PROJECTS / row["project"])
+        directory = Path(summary["workdir"])
+        known_paths[directory] = known_paths[root] = (row["project"], root)
+        thread = threads.get(uid, {})
+        if thread.get("project_id"):
+            project_paths.setdefault(thread["project_id"], root)
+        model, effort = preferred_settings(row, prefs.get(uid, {}))
+        sessions[uid] = (root, {**summary, "managed_by_worker": True, "model": model or thread.get("model"),
+                                "reasoning_effort": effort or thread.get("reasoning_effort"),
+                                "tokens_used": thread.get("tokens_used"), "forked_from": row.get("forked_from") or None,
+                                "updated_utc": max(summary["updated_utc"], desktop_updated_utc(thread), key=activity_order),
+                                **desktop_links(directory, uid)})
+
+    for pid, path in roots:
+        root = project_paths.setdefault(pid, path)
+        known_paths.setdefault(path, (names.get(pid) or root.name or str(root), root))
+    for thread in visible:
+        uid, pid = thread["id"], thread.get("project_id")
+        if uid in sessions:
+            continue
+        directory = desktop_path(thread.get("cwd")) or project_paths.get(pid)
+        if directory is None:
+            continue
+        match = next((known_paths[p] for p in (directory, *directory.parents) if p in known_paths), None)
+        name, root = match or (directory.name or str(directory), directory)
+        if pid:
+            root = project_paths.setdefault(pid, root)
+            name = names.get(pid) or name
+        model, effort = preferred_settings({}, prefs.get(uid, {}))
+        sessions[uid] = (root, {"session_id": uid, "title": thread.get("title") or "", "project": name,
+                                "workdir": str(directory), "turns": None, "read_only": None,
+                                "updated_utc": desktop_updated_utc(thread), "locked": is_locked(directory),
+                                "model": model or thread.get("model"), "reasoning_effort": effort or thread.get("reasoning_effort"),
+                                "tokens_used": thread.get("tokens_used"), "forked_from": thread.get("forked_from_id") or None,
+                                "managed_by_worker": False, **desktop_links(directory, uid)})
+
+    groups = {}
+    for root, session in sessions.values():
+        if root not in groups:
+            groups[root] = {"project": session["project"], "path": str(root), "managed_by_worker": False,
+                            "locked": is_locked(root), "desktop_project_url": desktop_project_url(root),
+                            "sessions": []}
+        group = groups[root]
+        group["sessions"].append(session)
+        group["managed_by_worker"] |= session["managed_by_worker"]
+        group["locked"] |= session["locked"]
+    for group in groups.values():
+        group["sessions"].sort(key=lambda s: activity_order(s["updated_utc"]), reverse=True)
+        group["latest_updated_utc"] = group["sessions"][0]["updated_utc"]
+        group["session_count"] = len(group["sessions"])
+    return recent[:5], sorted(groups.values(), key=lambda g: activity_order(g["latest_updated_utc"]), reverse=True)
 
 
 async def quota_data(include_usage):
@@ -876,8 +1108,11 @@ async def quota_data(include_usage):
             result = await _control.request("account/usage/read", None)
             if isinstance(result, dict):
                 data["usage_summary"], data["daily_usage"] = usage_fields(result)
+        data["available_models"], data["project_groups"] = [], []
+        with suppress(Exception):
+            data["available_models"] = await list_models(include_hidden=False)
         with suppress(sqlite3.Error, OSError):
-            data["recent_sessions"] = recent_sessions()
+            data["recent_sessions"], data["project_groups"] = dashboard_sessions()
     return data
 
 
@@ -905,6 +1140,102 @@ async def get_quota(include_usage: bool = True) -> dict[str, Any]:
 async def app_refresh_quota(include_usage: bool = True) -> dict[str, Any]:
     """刷新面板上的额度快照。"""
     return await quota_data(include_usage)
+
+
+def open_protocol_url(url: str):
+    os.startfile(url)
+
+
+def known_project_path(target):
+    for entry in list_projects():
+        base = Path(entry["path"])
+        if target == base:
+            return True
+        if target.parent == worktree_parent(base) and base.is_dir():
+            common = repo_common(base)
+            with project_lock(common, metadata=True):
+                if owned_worktree(base, target.name, common) == target:
+                    return True
+    with desktop_reader() as db:
+        for query in ("SELECT DISTINCT path FROM project_roots", "SELECT DISTINCT cwd AS path FROM threads"):
+            if any(desktop_path(row["path"]) == target for row in desktop_rows(db, query)):
+                return True
+    return False
+
+
+@server.tool(meta={"ui": {"visibility": ["app"]}})
+def app_open_in_codex(session_id: str | None = None, project_path: str | None = None) -> dict[str, Any]:
+    """在本机 Codex 桌面版打开指定会话或已知项目目录。"""
+    if session_id is not None:
+        url = f"codex://threads/{str(UUID(session_id))}"
+    else:
+        target = desktop_path(project_path)
+        if target is None or not target.is_absolute() or not plain_path(target).is_dir():
+            raise ValueError("请指定已存在的项目绝对目录。")
+        if not known_project_path(target):
+            raise ValueError("未知项目目录。")
+        url = desktop_project_url(target)
+    open_protocol_url(url)
+    return {"opened": True, "url": url}
+
+
+def turn_context(turn):
+    user_text, paths = [], {}
+    review = final = last = ""
+    commands = 0
+    for item in turn.get("items") or []:
+        kind = item.get("type")
+        if kind == "userMessage":
+            user_text.extend(part["text"] for part in item.get("content") or []
+                             if part.get("type") == "text" and isinstance(part.get("text"), str))
+        elif kind == "exitedReviewMode":
+            review = (item.get("review") or "").strip() or review
+        elif kind == "agentMessage":
+            message = (item.get("text") or "").strip()
+            if message:
+                last = message
+                if item.get("phase") == "final_answer":
+                    final = message
+        elif kind == "commandExecution":
+            commands += 1
+        elif kind == "fileChange":
+            for change in item.get("changes") or []:
+                path = change.get("path")
+                if isinstance(path, str) and path and len(paths) < 15:
+                    paths[path] = None
+    return {"turn_id": turn.get("id"), "status": turn.get("status"), "user_text": "\n".join(user_text)[:2000],
+            "assistant_text": (review or final or last)[:4000], "commands_count": commands, "files_changed": list(paths)}
+
+
+@server.tool()
+async def get_session_context(session_id: str, max_turns: int = 10) -> dict[str, Any]:
+    """读取会话最近 1 到 30 轮的用户正文、最终答复、命令数及变更路径。"""
+    uid = str(UUID(session_id))
+    if not 1 <= max_turns <= 30:
+        raise ValueError("max_turns 须在 1 到 30 之间。")
+    result = await _control.request("thread/read", {"threadId": uid, "includeTurns": True})
+    thread = result["thread"]
+    turns = thread.get("turns") or []
+    with session_reader() as db:
+        local = local_session(db, uid)
+    desktop = desktop_thread(uid)
+    directory = desktop_path(thread.get("cwd") or local.get("workdir") or desktop.get("cwd"))
+    if directory is None and local.get("project"):
+        directory = Path(local.get("registered_root") or PROJECTS / local["project"])
+    return {"session_id": uid, "title": local.get("title") or thread.get("name") or desktop.get("title")
+            or thread.get("title") or thread.get("preview") or "", "cwd": str(directory) if directory else "",
+            "model": local["preferred_model"] or desktop.get("model") or thread.get("model"),
+            "reasoning_effort": local["preferred_effort"] or desktop.get("reasoning_effort") or thread.get("reasoningEffort"),
+            "forked_from": local.get("forked_from") or thread.get("forkedFromId") or desktop.get("forked_from_id"),
+            "tokens_used": desktop.get("tokens_used"), "total_turns": len(turns),
+            "turns": [turn_context(turn) for turn in turns[-max_turns:]],
+            **desktop_links(directory or Path(), uid)}
+
+
+@server.tool(meta={"ui": {"visibility": ["app"]}})
+async def app_get_session_context(session_id: str, max_turns: int = 10) -> dict[str, Any]:
+    """在面板中读取会话上下文。"""
+    return await get_session_context(session_id, max_turns)
 
 
 @server.tool()
@@ -944,6 +1275,7 @@ class AppServerTurn:
         self.step = self.request_id = 0
         self.thread_id = self.turn_id = None
         self.ended = self.completed = self.writer_conflict = False
+        self.handled_writer_conflict = False
         self.error = self.last_message = self.final_message = self.review_message = ""
         self.quota = QuotaSnapshot()
         self.usage = None
@@ -1081,22 +1413,56 @@ class AppServerTurn:
         return None
 
 
+async def open_task_thread(rpc, options, project_id, session_id, *, fork, fork_on_conflict):
+    if session_id is None:
+        result = await rpc.request("thread/start", {**options, "projectId": project_id, "ephemeral": False})
+        return result["thread"], None
+    params = {**options, "threadId": session_id, "excludeTurns": True}
+    if not fork:
+        try:
+            result = await rpc.request("thread/resume", params)
+        except RpcError as exc:
+            if not fork_on_conflict or "already has an active writer" not in str(exc).casefold():
+                raise
+            rpc.error = ""
+            rpc.writer_conflict = False
+            rpc.handled_writer_conflict = True
+        else:
+            if result["thread"]["id"] != session_id:
+                raise ValueError("Codex 返回了不同的会话编号。")
+            return result["thread"], None
+    result = await rpc.request("thread/fork", {**params, "ephemeral": False})
+    if str(UUID(result["thread"]["id"])) == session_id:
+        raise ValueError("Codex 未返回新的分叉会话编号。")
+    return result["thread"], session_id
+
+
 async def run_turn(name, base, source, project, instruction, read_only, session_id,
-                   title, reasoning_effort, model, ctx, review_target=None):
+                   title, reasoning_effort, model, ctx, review_target=None, *, fork=False, fork_on_conflict=False):
+    requested_model, requested_effort = model, reasoning_effort
+    forked_from = None
+    create_worktree = session_id is None
     with project_lock(project):
         if session_id:
             # Read the last successful mode under the same lock as its update.
             saved = saved_session(session_id)
             if saved is None:
                 raise ValueError("会话记录已移除。")
-            if saved["worktree_removed"]:
+            switching_worktree = fork and project != Path(saved["workdir"] or base)
+            if saved["worktree_removed"] and not switching_worktree:
                 raise ValueError("原工作树已移除，无法续接这个会话。")
+            create_worktree = switching_worktree
             if read_only is None:
                 read_only = bool(saved["read_only"])
+            if model is None:
+                model = saved["preferred_model"] or None
+            if reasoning_effort is None:
+                reasoning_effort = saved["preferred_effort"] or None
+            validate_settings(reasoning_effort, model)
         if resolve_project(name)[1:] != (base, source):
             raise ValueError("项目授权已撤销或改绑。")
         if project != base:
-            await asyncio.to_thread(prepare_worktree, base, project.name, create=not read_only and not session_id)
+            await asyncio.to_thread(prepare_worktree, base, project.name, create=not read_only and create_worktree)
         cli = await asyncio.to_thread(resolve_codex_cli)
         if read_only or session_id or source == "registered":
             if not project.is_dir():
@@ -1143,30 +1509,31 @@ async def run_turn(name, base, source, project, instruction, read_only, session_
                         if reasoning_effort:
                             config["model_reasoning_effort"] = reasoning_effort
                         options["config"] = config
-                    if session_id is None:
-                        result = await rpc.request("thread/start", {**options, "ephemeral": False,
-                                                                   "projectId": project_id})
-                        session_id = str(UUID(result["thread"]["id"]))
+                    thread, forked_from = await open_task_thread(rpc, options, project_id, session_id,
+                                                                 fork=fork, fork_on_conflict=fork_on_conflict)
+                    new_session = session_id is None or forked_from is not None
+                    session_id = str(UUID(thread["id"]))
+                    if new_session:
+                        if forked_from and not fork:
+                            title = f"{title or '会话'} · 续"[:80]
                         with database() as db:
                             db.execute("""INSERT INTO sessions(session_id, project, read_only, title,
-                                          updated_utc, turns, workdir, registered_root)
-                                          VALUES(?, ?, ?, ?, CURRENT_TIMESTAMP, 0, ?, ?)""",
+                                          updated_utc, turns, workdir, registered_root, preferred_model, preferred_effort, forked_from)
+                                          VALUES(?, ?, ?, ?, CURRENT_TIMESTAMP, 0, ?, ?, ?, ?, ?)""",
                                        (session_id, name, read_only, title, str(project),
-                                        str(base) if source == "registered" else ""))
-                        await rpc.progress("会话已开始")
-                        with suppress(RpcError):
-                            await rpc.request("thread/name/set", {"threadId": session_id, "name": title})
+                                        str(base) if source == "registered" else "", model or "", reasoning_effort or "",
+                                        forked_from or ""))
+                    await rpc.progress("会话已开始")
+                    if forked_from:
+                        if project_id:
+                            await rpc.request("thread/metadata/update", {"threadId": session_id, "projectId": project_id})
+                        await rpc.request("thread/name/set", {"threadId": session_id, "name": title})
                     else:
-                        result = await rpc.request("thread/resume", {**options, "threadId": session_id,
-                                                                    "excludeTurns": True})
-                        thread = result["thread"]
-                        if thread["id"] != session_id:
-                            raise ValueError("Codex 返回了不同的会话编号。")
-                        await rpc.progress("会话已开始")
-                        if project_id and thread.get("projectId") != project_id:
-                            with suppress(RpcError):
-                                await rpc.request("thread/metadata/update", {"threadId": session_id,
-                                                                            "projectId": project_id})
+                        with suppress(RpcError):
+                            if new_session:
+                                await rpc.request("thread/name/set", {"threadId": session_id, "name": title})
+                            elif project_id and thread.get("projectId") != project_id:
+                                await rpc.request("thread/metadata/update", {"threadId": session_id, "projectId": project_id})
 
                     rpc.thread_id = session_id
                     if review_target is not None:
@@ -1205,7 +1572,9 @@ async def run_turn(name, base, source, project, instruction, read_only, session_
                     pass
                 finally:
                     await asyncio.to_thread(kill_tree, proc)
-                rpc.writer_conflict |= await asyncio.wrap_future(stderr_job)
+                stderr_conflict = await asyncio.wrap_future(stderr_job)
+                if not rpc.handled_writer_conflict:
+                    rpc.writer_conflict |= stderr_conflict
 
         changed = rpc.changed
         reply = rpc.review_message or rpc.final_message or rpc.last_message
@@ -1233,10 +1602,12 @@ async def run_turn(name, base, source, project, instruction, read_only, session_
                                      (read_only, session_id)).fetchone()
                 if updated is None:
                     raise ValueError("会话记录已移除。")
+                if not new_session and (requested_model is not None or requested_effort is not None):
+                    store_session_settings(db, session_id, requested_model, requested_effort)
         except (sqlite3.Error, ValueError) as exc:
             raise RuntimeError(f"保存轮次失败，session_id={session_id}，changed_files={list(changed)}。{exc}") from exc
         return {
-            "session_id": session_id, "project": str(project), "workdir": str(project),
+            "session_id": session_id, "forked_from": forked_from, "project": str(project), "workdir": str(project),
             "read_only": read_only, "turns": updated["turns"], "reply": reply, "changed_files": list(changed),
             "commands_run": list(rpc.commands), "usage": rpc.usage, "quota": rpc.quota.render(),
             **desktop_links(project, session_id),
@@ -1261,13 +1632,8 @@ async def start_task(project: str, instruction: str, read_only: bool = False, ti
                           title.strip()[:80], reasoning_effort, model, ctx)
 
 
-@server.tool()
-async def continue_task(session_id: str, instruction: str, read_only: bool | None = None,
-                        reasoning_effort: Effort | None = None, model: str | None = None,
-                        ctx: Context | None = None) -> dict[str, Any]:
-    """按编号续接原目录。默认沿用上次成功的权限，显式 read_only 可切换本轮权限。"""
-    validate_turn(instruction, reasoning_effort, model)
-    row = saved_session(session_id)
+def session_workspace(uid):
+    row = saved_session(uid)
     if row is None:
         raise ValueError("未知会话编号，请调用 list_sessions 查找本工具的会话。")
     name, base, source = resolve_project(row["project"])
@@ -1279,8 +1645,35 @@ async def continue_task(session_id: str, instruction: str, read_only: bool | Non
         if directory.parent != worktree_parent(base):
             raise ValueError("会话工作目录与当前项目授权不符。")
         validate_worktree(directory.name)
-    return await run_turn(name, base, source, directory, instruction, read_only, session_id,
-                          row["title"], reasoning_effort, model, ctx)
+    return row, name, base, source, directory
+
+
+@server.tool()
+async def continue_task(session_id: str, instruction: str, read_only: bool | None = None,
+                        reasoning_effort: Effort | None = None, model: str | None = None,
+                        ctx: Context | None = None, *, fork_on_conflict: bool = True) -> dict[str, Any]:
+    """续接原目录并沿用上次权限及模型偏好。桌面写锁冲突时默认分叉续跑。"""
+    uid = str(UUID(session_id))
+    validate_turn(instruction, reasoning_effort, model)
+    row, name, base, source, directory = session_workspace(uid)
+    return await run_turn(name, base, source, directory, instruction, read_only, uid,
+                          row["title"], reasoning_effort, model, ctx, fork_on_conflict=fork_on_conflict)
+
+
+@server.tool()
+async def fork_task(session_id: str, instruction: str, read_only: bool | None = None, title: str | None = None,
+                    reasoning_effort: Effort | None = None, model: str | None = None,
+                    worktree: str | None = None, ctx: Context | None = None) -> dict[str, Any]:
+    """从已有会话继承历史并在新会话执行，可指定同项目的工作树。"""
+    uid = str(UUID(session_id))
+    validate_turn(instruction, reasoning_effort, model)
+    row, name, base, source, directory = session_workspace(uid)
+    if worktree is not None:
+        validate_worktree(worktree)
+        directory = plain_path(worktree_parent(base) / worktree)
+    title = (title or f"{row['title'] or '会话'} · 分叉").strip()[:80]
+    return await run_turn(name, base, source, directory, instruction, read_only, uid,
+                          title, reasoning_effort, model, ctx, fork=True)
 
 
 def resolve_review_target(directory, target):
@@ -1346,12 +1739,17 @@ def list_sessions(project: str | None = None, limit: int = 20) -> list[dict]:
         params.append(name)
     with database() as db:
         records = []
-        for row in db.execute(sql + " ORDER BY rowid DESC LIMIT ?", [*params, limit]):
+        rows = db.execute(sql + " ORDER BY rowid DESC LIMIT ?", [*params, limit]).fetchall()
+        prefs = session_preferences(db, [row["session_id"] for row in rows])
+        for row in rows:
             record = dict(row)
             record.pop("worktree_removed", None)
             registered = record.pop("registered_root")
             directory = Path(record["workdir"] or registered or PROJECTS / record["project"])
+            model, effort = preferred_settings(record, prefs.get(record["session_id"], {}))
             records.append({**record, "read_only": bool(record["read_only"]), "workdir": str(directory),
+                            "preferred_model": model or None, "preferred_effort": effort or None,
+                            "forked_from": record["forked_from"] or None,
                             **desktop_links(directory, row["session_id"])})
         return records
 

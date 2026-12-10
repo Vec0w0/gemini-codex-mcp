@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, closing, contextmanager
 import hashlib
 import json
 import os
@@ -19,19 +19,25 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 
+import anyio
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.server.stdio import stdio_server
 
 
 HERE = Path(__file__).resolve().parent
 TITLE = "联调两阶段验证"
 OLD_ID = str(uuid4())
+DESKTOP_ID = str(uuid4())
+PINNED_ID = str(uuid4())
 SENTINEL_EMAIL = "sentinel-private@example.com"
-ALL_TOOLS = {
+PANEL_ONLY = {"app_refresh_quota", "app_open_in_codex", "app_set_session_model", "app_get_session_context"}
+MODEL_TOOLS = {
     "start_task", "continue_task", "list_sessions", "list_projects",
-    "list_models", "open_codex_quota", "get_quota", "app_refresh_quota",
+    "list_models", "open_codex_quota", "get_quota", "fork_task", "get_session_context", "set_session_model",
     "review_changes", "list_worktrees", "diff_worktree", "cleanup_worktree",
 }
+ALL_TOOLS = MODEL_TOOLS | PANEL_ONLY
 
 
 def passed(label):
@@ -68,78 +74,265 @@ def check_plugin_bundle():
     manifest = json.loads((HERE / "plugin.json").read_text(encoding="utf-8"))
     allowed = {"name", "displayName", "description", "version", "logo", "repository", "suggestedPrompts",
                "author", "homepage", "disabled"}
-    assert set(manifest) <= allowed and manifest["name"] == "codex-worker" and manifest["version"] == "0.4.0"
+    assert set(manifest) <= allowed and manifest["name"] == "codex-worker" and manifest["version"] == "0.5.0"
     assert len(manifest["suggestedPrompts"]) == 3 and all(manifest["suggestedPrompts"])
     logo = HERE / manifest["logo"]
     svg = ElementTree.fromstring(logo.read_text(encoding="utf-8"))
     assert svg.attrib.get("viewBox") == "0 0 256 256"
     rule = (HERE / "rules/AGENTS.md").read_text(encoding="utf-8")
-    assert not rule.lstrip().startswith("---")
+    assert not rule.lstrip().startswith("---") and "fork_task" in rule and "forked_from" in rule
     assert "在 Codex 打开项目" in rule and "在 Codex 打开本次对话" in rule and "quota.summary_line" in rule
     skill = (HERE / "skills/codex-collab/SKILL.md").read_text(encoding="utf-8")
     assert skill.startswith("---\n") and "name: codex-collab" in skill and "review_changes" in skill
-    html = (HERE / "quota_app.html").read_text(encoding="utf-8")
-    assert "<script type=\"module\">" in html and len(html.encode("utf-8")) < 10 * 1024 * 1024
-    assert "app_refresh_quota" in html and "状态未知" in html and "awaitingInitial" in html
+    readme = (HERE / "README.md").read_text(encoding="utf-8")
+    for doc in (skill, readme):
+        assert "v0.5.0" in doc and all(name in doc for name in ALL_TOOLS)
+    script = panel_script()
+    assert "CodexQuotaMonitor" in script and "app_refresh_quota" in script
     node = shutil.which("node")
-    if node:
-        vm_check = r"""
-const fs = require("node:fs"), vm = require("node:vm"), assert = require("node:assert/strict");
-const html = fs.readFileSync(process.argv[1], "utf8");
-const start = html.indexOf("const state = {");
-const end = html.lastIndexOf("</script>");
-assert.ok(start > 0 && end > start);
-const code = html.slice(start, end);
-new vm.Script(code);
-let instance = null, refreshCalls = [], timers = [];
+    if not node:
+        raise RuntimeError("离线面板交互测试需要 Node.js。")
+    result = subprocess.run([node, "-e", PANEL_VM], input=script, capture_output=True, encoding="utf-8", timeout=20)
+    assert result.returncode == 0, result.stderr
+    passed("v0.5.0 manifest, rules, skill and README tool inventory")
+    passed("Node VM remaining quota, project accordion/filter, Desktop links, context cache, model selectors and 45s refresh")
+    return script
+
+
+def panel_script():
+    path = HERE / "quota_app.html"
+    assert path.stat().st_size < 10 * 1024 * 1024
+    marker = b"const state = {"
+    chunks = []
+    with path.open("rb", buffering=0) as stream:
+        head = b"".join(stream.readline() for _ in range(291))
+        assert b'<script type="module">' in head
+        # Search backwards from EOF. The SDK aliases ahead of state leave a full block of clearance.
+        pos = stream.seek(0, os.SEEK_END)
+        while pos:
+            length = min(pos, 64)
+            pos -= length
+            stream.seek(pos)
+            block = stream.read(length)
+            edge = block + (chunks[-1][:32] if chunks else b"")
+            chunks.append(block)
+            start = edge.find(marker)
+            if 0 <= start < length:
+                tail = b"".join(reversed(chunks))[start:]
+                script, closing_tag, _ = tail.rpartition(b"</script>")
+                assert closing_tag
+                return script.decode("utf-8")
+            if b"const applyHostFonts" in edge:
+                break
+    raise AssertionError("quota panel business script boundary missing")
+
+
+PANEL_VM = r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+const assert = require("node:assert/strict");
+
+// Only the DOM operations used by the dashboard. Exercise its installed listeners, not copies of their logic.
+class Element {
+  constructor(tag) {
+    this.tag = tag;
+    this.children = [];
+    this.dataset = {};
+    this.attrs = {};
+    this.events = {};
+    this.hidden = false;
+  }
+  setAttribute(k, value) {
+    this.attrs[k] = value;
+    if (k.startsWith("data-")) this.dataset[k.slice(5)] = value;
+    if (k === "hidden") this.hidden = true;
+  }
+  get firstElementChild() { return this.children[0] || null; }
+  get nextElementSibling() {
+    return this.parent?.children[this.parent.children.indexOf(this) + 1] || null;
+  }
+  remove() {
+    if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1);
+    this.parent = null;
+  }
+  insertBefore(node, before) {
+    node.remove();
+    const i = before ? this.children.indexOf(before) : this.children.length;
+    assert(i >= 0);
+    this.children.splice(i, 0, node);
+    node.parent = this;
+  }
+  matches(selector) {
+    if (selector.startsWith("#")) return this.attrs.id === selector.slice(1);
+    if (selector.startsWith(".")) return (this.className || this.attrs.class || "").split(/\s+/).includes(selector.slice(1));
+    const attr = /^\[([\w-]+)(?:="([^"]*)")?\]$/.exec(selector);
+    return attr && attr[1] in this.attrs && (attr[2] === undefined || this.attrs[attr[1]] === attr[2]);
+  }
+  closest(selector) {
+    for (let el = this; el; el = el.parent) if (el.matches(selector)) return el;
+    return null;
+  }
+  querySelectorAll(selector) {
+    return this.children.flatMap(el => [...(el.matches(selector) ? [el] : []), ...el.querySelectorAll(selector)]);
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0]; }
+  addEventListener(type, fn) { this.events[type] = fn; }
+  async fire(type) {
+    const event = { target: this, stopped: false, stopPropagation() { this.stopped = true; } };
+    for (let el = this; el; el = el.parent) {
+      if (el.events[type]) await el.events[type](event);
+      if (event.stopped) return;
+    }
+    assert.fail("action did not stop propagation");
+  }
+  set innerHTML(markup) {
+    this.markup = markup;
+    this.children = [];
+    const stack = [this];
+    for (const [, close, tag, attrs] of markup.matchAll(/<(\/?)([\w-]+)\b([^>]*)>/g)) {
+      if (close) { assert.equal(stack.pop().tag, tag); continue; }
+      const node = new Element(tag);
+      for (const [, k, v] of attrs.matchAll(/([\w-]+)(?:="([^"]*)")?/g)) node.setAttribute(k, v || "");
+      stack.at(-1).insertBefore(node, null);
+      if (tag === "option" && (node.parent.value === undefined || "selected" in node.attrs)) {
+        node.parent.value = node.attrs.value;
+      }
+      if (!["input", "br", "hr"].includes(tag)) stack.push(node);
+    }
+    assert.equal(stack.length, 1);
+  }
+}
+
+const root = new Element("div");
+const document = {
+  documentElement: new Element("html"), hidden: false,
+  getElementById: id => id === "root" ? root : root.querySelector("#" + id),
+  querySelectorAll: selector => root.querySelectorAll(selector), createElement: tag => new Element(tag),
+};
+const calls = [], timers = new Map();
+let app, tick = 0, contextReads = 0;
+const session = { session_id: "one", title: "<title>", model: "legacy-model", reasoning_effort: "ultra",
+  tokens_used: 1410000, turns: 2, forked_from: "parent" };
+const group = (name, managed, sessions) => ({ project: name, path: "C:\\" + name, managed_by_worker: managed,
+  session_count: sessions.length, sessions });
+const snapshot = { fetched_at_epoch: 100, plan_type: "plus", ordinary_usage_allowed: true,
+  primary_window: { used_percent: 1, remaining_percent: 99 }, secondary_window: { used_percent: 65, remaining_percent: 35 },
+  extra_limits: [{ limit_id: "sol", secondary_window: { used_percent: 85, remaining_percent: 15 } }],
+  available_models: [{ id: "lite", supported_reasoning_efforts: ["low", "high"] }],
+  project_groups: [group("A", true, [session]), group("B", false, []), group("C", true, [])] };
 class FakeApp {
-  constructor() { instance = this; }
+  constructor() { app = this; }
   async connect() {}
   getHostCapabilities() { return { message: true, serverTools: true }; }
   getHostContext() { return { theme: "dark" }; }
-  async callServerTool(req) {
-    refreshCalls.push(req);
-    return { structuredContent: { fetched_at_epoch: 100 + refreshCalls.length, plan_type: "plus",
-      ordinary_usage_allowed: null, primary_window: null, secondary_window: null,
-      extra_limits: [{ limit_id: "sol", model_slug: "gpt-6.2-sol",
-        secondary_window: { used_percent: 20, remaining_percent: 80, resets_at: 1999999999 } }] } };
+  async callServerTool({name, arguments: args}) {
+    calls.push([name, {...args}]);
+    switch (name) {
+      case "app_refresh_quota": return { structuredContent: structuredClone(snapshot) };
+      case "app_open_in_codex": return { structuredContent: { opened: true } };
+      case "app_set_session_model":
+        Object.assign(session, { model: args.model, reasoning_effort: args.reasoning_effort });
+        return { structuredContent: {...args} };
+      case "app_get_session_context":
+        ++contextReads;
+        return { content: [{ text: JSON.stringify({session_id: "one", cwd: "C:\\A", tokens_used: 1410000,
+          total_turns: 1, turns: [{user_text: "<input>", assistant_text: "<script>bad", commands_count: 1, files_changed: ["<path>"]}]}) }] };
+      default: throw Error(name);
+    }
   }
 }
-const root = { innerHTML: "" };
-const ctx = vm.createContext({
-  App: FakeApp, applyDocumentTheme() {}, applyHostStyleVariables() {}, applyHostFonts() {},
-  document: { hidden: false, documentElement: { dataset: {} },
-    getElementById(id) { return id === "root" ? root : null; },
-    querySelectorAll() { return []; } },
-  setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; },
-  clearTimeout() {}, setInterval() { return 1; }, clearInterval() {},
-  Date, Math, Number, String, Boolean, Array, JSON, Object, Promise, Error,
-});
-vm.runInContext(code, ctx);
+function timer(fn, ms) { timers.set(++tick, {fn, ms}); return tick; }
+const ctx = vm.createContext({ document, App: FakeApp, applyDocumentTheme() {}, applyHostFonts() {}, applyHostStyleVariables() {},
+  setInterval: timer, setTimeout: timer, clearInterval: id => timers.delete(id), clearTimeout: id => timers.delete(id) });
+new vm.Script(fs.readFileSync(0, "utf8"), { filename: "quota-panel.js" }).runInContext(ctx);
+const flush = () => new Promise(resolve => setImmediate(resolve));
+async function fireTimer(ms) {
+  const task = [...timers.values()].findLast(timer => timer.ms === ms);
+  assert.ok(task);
+  task.fn();
+  await flush();
+}
+function action(el, name) {
+  const node = el.querySelector('[data-action="' + name + '"]');
+  assert.ok(node, name);
+  return node;
+}
 (async () => {
-  await new Promise((r) => setImmediate(r));
-  // Trigger initial 600ms fallback when no ontoolresult arrived.
-  const fb = timers.find((t) => t.ms === 600);
-  assert.ok(fb);
-  fb.fn();
-  await new Promise((r) => setImmediate(r));
-  assert.equal(refreshCalls.length, 1);
-  assert.equal(refreshCalls[0].arguments.include_usage, true);
-  assert.ok(root.innerHTML.includes("状态未知") && root.innerHTML.includes("gpt-6.2-sol"));
-  // Sticky include_usage: false across refreshes + stale result rejection.
-  instance.ontoolinput({ arguments: { include_usage: false } });
-  const fb2 = timers[timers.length - 1];
-  fb2.fn();
-  await new Promise((r) => setImmediate(r));
-  assert.equal(refreshCalls[1].arguments.include_usage, false);
-  instance.ontoolresult({ structuredContent: { fetched_at_epoch: 50, plan_type: "stale" } });
-  assert.ok(!root.innerHTML.includes("stale"));
-})().catch((e) => { console.error(e); process.exit(1); });
+  await flush();
+  await fireTimer(600);
+  assert.deepEqual(calls[0], ["app_refresh_quota", {include_usage: true}]);
+  const summary = document.getElementById("quotaSummary");
+  assert.match(summary.markup, /pct-main">剩余 99%/);
+  assert.match(summary.markup, /pct-sub">已用 1%/);
+  assert.match(summary.markup, /fill ok" style="width:99%/);
+  assert.match(summary.markup, /fill warn" style="width:35%/);
+  assert.match(summary.markup, /badge err">剩余 15%/);
+  const panel = document.getElementById("projectPanel");
+  const groups = () => panel.querySelectorAll(".project-group");
+  const collapsed = () => groups().map(g => g.children[1].hidden);
+  assert.deepEqual(collapsed(), [false, true, true]);
+  await action(panel, "expand").fire("click");
+  assert.deepEqual(collapsed(), [false, false, false]);
+  await action(panel, "collapse").fire("click");
+  assert.deepEqual(collapsed(), [true, true, true]);
+  await action(groups()[0], "project").fire("click");
+  await action(panel, "worker-only").fire("click");
+  assert.deepEqual(groups().map(g => g.dataset.key), ["C:\\A", "C:\\C"]);
+  await action(panel, "all-projects").fire("click");
+  const g = groups()[0], row = g.querySelector(".session-card");
+  await action(g, "open-project").fire("click");
+  assert.deepEqual(calls.at(-1), ["app_open_in_codex", {project_path: "C:\\A"}]);
+  const buttons = row.querySelectorAll('[data-action="open-session"]');
+  assert.equal(buttons.length, 2);
+  for (const button of buttons) {
+    await button.fire("click");
+    assert.deepEqual(calls.at(-1), ["app_open_in_codex", {session_id: "one"}]);
+  }
+  assert.match(row.children[0].markup, /1\.41M tok/);
+  assert.match(row.children[0].markup, /分叉续接/);
+  await action(row, "context").fire("click");
+  assert.deepEqual(calls.at(-1), ["app_get_session_context", {session_id: "one", max_turns: 10}]);
+  const drawer = row.children[1], scroll = drawer.querySelector(".turn-list");
+  scroll.scrollTop = 19;
+  assert.match(drawer.markup, /&lt;script&gt;bad/);
+  assert.match(drawer.markup, /&lt;path&gt;/);
+  const model = action(row, "model");
+  assert.equal(model.value, "legacy-model");
+  model.value = "lite";
+  await model.fire("change");
+  assert.deepEqual(calls.at(-1), ["app_set_session_model", {session_id: "one", model: "lite", reasoning_effort: ""}]);
+  const effort = action(row, "effort");
+  assert.deepEqual(effort.children.map(e => e.attrs.value), ["", "low", "high"]);
+  effort.value = "high";
+  await effort.fire("change");
+  assert.deepEqual(calls.at(-1), ["app_set_session_model", {session_id: "one", model: "lite", reasoning_effort: "high"}]);
+  snapshot.fetched_at_epoch++;
+  snapshot.project_groups.reverse();
+  await fireTimer(45000);
+  assert.equal(groups()[2], g);
+  assert.deepEqual(collapsed(), [true, true, false]);
+  assert(!drawer.hidden && drawer.querySelector(".turn-list") === scroll && scroll.scrollTop === 19);
+  assert.equal(document.getElementById("projectFeedback").textContent, "✓ 已保存");
+  assert.equal(action(row, "effort").value, "high");
+  await action(row, "context").fire("click");
+  await action(row, "context").fire("click");
+  assert.equal(contextReads, 1);
+  await action(row, "refresh-context").fire("click");
+  assert.equal(contextReads, 2);
+
+  app.ontoolresult({structuredContent: {plan_type: "legacy", fetched_at_epoch: 102,
+    recent_sessions: ["X", "Y", "X"].map((project,i) => ({project, workdir: project, session_id: String(i)}))}});
+  assert.deepEqual(collapsed(), [false, false]);
+  assert.equal(groups()[0].children[1].children.length, 2);
+  assert.match(summary.markup, /状态未知/);
+  app.ontoolinput({arguments: {include_usage: false}});
+  snapshot.fetched_at_epoch = 103;
+  await fireTimer(600);
+  assert.deepEqual(calls.at(-1), ["app_refresh_quota", {include_usage: false}]);
+  app.ontoolresult({structuredContent: {fetched_at_epoch: 50, plan_type: "stale"}});
+  assert(!summary.markup.includes("stale") && panel.hidden);
+})().catch(err => { console.error(err); process.exitCode = 1; });
 """
-        check = subprocess.run([node, "-e", vm_check, str(HERE / "quota_app.html")],
-                               capture_output=True, text=True, timeout=15)
-        assert check.returncode == 0, check.stderr
-    passed("plugin.json, logo.svg, rules/AGENTS.md, skills/codex-collab/SKILL.md and quota_app.html VM behavior")
 
 
 def old_database(w):
@@ -165,11 +358,52 @@ def old_database(w):
     assert record["session_id"] == OLD_ID and record["project"] == "Straße" and record["read_only"] is True
     assert record["workdir"] == str(w.PROJECTS / "Straße") and record["title"] == ""
     assert record["created_utc"] == record["updated_utc"] and record["turns"] == 1
+    assert all(record[key] is None for key in ("preferred_model", "preferred_effort", "forked_from"))
+    assert all(w.saved_session(OLD_ID)[key] == "" for key in ("preferred_model", "preferred_effort", "forked_from"))
     check_links(record, Path(record["workdir"]), OLD_ID)
     assert w.list_sessions() == [record]
     history, = w.list_projects()
     assert not history["exists"] and not history["locked"] and history["latest_session_id"] == OLD_ID
-    passed("four-column migration to worktree_removed under concurrent opens, CASEFOLD index, historical project")
+    passed("concurrent four-column migration, preference and lineage defaults, CASEFOLD index, historical project")
+
+
+def desktop_fixture(temp):
+    path = temp / "state_5.sqlite"
+    project = temp / "Desktop 项目"
+    project.mkdir()
+    cwd = "\\\\?\\" + str(project)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT);
+            CREATE TABLE project_roots(project_id TEXT, path TEXT);
+            CREATE TABLE threads(id TEXT PRIMARY KEY, project_id TEXT, title TEXT, cwd TEXT, source TEXT,
+                archived INTEGER, is_pinned INTEGER, updated_at INTEGER, model TEXT, reasoning_effort TEXT, tokens_used INTEGER);
+            INSERT INTO projects VALUES ('desktop', 'Desktop fixture');
+        """)
+        db.execute("INSERT INTO project_roots VALUES ('desktop', ?)", (cwd,))
+        db.executemany("INSERT INTO threads VALUES(?,?,?,?,?,?,?,?,?,?,?)", [
+            (DESKTOP_ID, "desktop", "Desktop chat", cwd, "vscode", None, 0, 1800000002, "desktop-model", "high", 1410000),
+            (PINNED_ID, None, "Pinned CLI", cwd, "cli", 0, 1, 1800000001, "pinned", "low", 0),
+            (OLD_ID, None, "Desktop duplicate", str(temp / "projects/Straße"), "vscode", 0, 0, 1700000000, "old", "low", 17),
+            (str(uuid4()), "desktop", "Archived", cwd, "vscode", 1, 1, 1900000000, None, None, 0),
+            (str(uuid4()), "desktop", "Unpinned CLI", cwd, "cli", 0, 0, 1900000001, None, None, 0),
+        ])
+    turns = [
+        {"id": "one", "items": [
+            {"type": "userMessage", "content": [{"type": "text", "text": "first"}, {"type": "image"},
+                                                 {"type": "text", "text": "second"}]},
+            {"type": "agentMessage", "text": "comment"}, {"type": "agentMessage", "text": "last"},
+            {"type": "commandExecution"}, {"type": "commandExecution"},
+            {"type": "fileChange", "changes": [{"path": p} for p in ["x", "x", "y"]]}]},
+        {"id": "two", "items": [{"type": "agentMessage", "phase": "final_answer", "text": "final"},
+                                 {"type": "agentMessage", "text": "later"}]},
+        {"id": "three", "items": [
+            {"type": "userMessage", "content": [{"type": "text", "text": "u" * 2001}]},
+            {"type": "agentMessage", "phase": "final_answer", "text": "fallback"},
+            {"type": "exitedReviewMode", "review": "r" * 4001},
+            {"type": "fileChange", "changes": [{"path": str(i)} for i in range(20)]}]}]
+    (temp / f"history-{DESKTOP_ID}.json").write_text(json.dumps(turns), encoding="utf-8")
+    return path
 
 
 def check_cli(w, temp):
@@ -282,6 +516,7 @@ def check_installer(w, temp, env):
 FAKE_CLI = r"""
 import json, os, sqlite3, sys, time
 from pathlib import Path
+from uuid import UUID, uuid4
 
 scenario, thread, directory = sys.argv[1:4]
 directory = Path(directory)
@@ -310,6 +545,13 @@ def reverse(method, expected):
 
 def reject(message, code=-32000):
     send(id=req["id"], error={"code": code, "message": message})
+
+def history_file(uid):
+    return directory / f"history-{UUID(uid)}.json"
+
+def history(uid):
+    path = history_file(uid)
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
 
 while True:
     req = receive()
@@ -424,6 +666,16 @@ while True:
         send(id=req["id"], result={"project": projects[-1]})
     elif method == "thread/start":
         send(id=req["id"], result={"thread": {"id": thread, "projectId": p["projectId"]}})
+    elif method == "thread/fork":
+        assert p["ephemeral"] is False and p["excludeTurns"] is True
+        inherited = history(p["threadId"])
+        assert inherited, "fixture forks must start from a completed source turn"
+        thread = str(uuid4())
+        history_file(thread).write_text(json.dumps(inherited), encoding="utf-8")
+        send(id=req["id"], result={"thread": {"id": thread}})
+    elif method == "thread/read":
+        assert p == {"threadId": p["threadId"], "includeTurns": True}
+        send(id=req["id"], result={"thread": {"id": p["threadId"], "turns": history(p["threadId"])}})
     elif method == "thread/name/set":
         db = Path(os.environ["CODEX_WORKER_STATE_DIR"]) / "sessions.sqlite3"
         with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
@@ -435,7 +687,8 @@ while True:
             send(id=req["id"], result={})
     elif method == "thread/resume":
         if scenario == "json-writer":
-            reject("already has an active writer")
+            notify("error", error={"message": "already has an active writer"})
+            reject("already has an active writer", code=-32600)
             continue
         if scenario == "writer":
             sys.stderr.buffer.write(b"already has an active writer\n" + b"x" * 6000)
@@ -463,6 +716,7 @@ while True:
         notify("item/completed", item=rev_item)
         notify("turn/completed", turn={"id": turn_id, "status": "completed", "items": [msg_item, rev_item]})
     elif method == "turn/start":
+        assert p["threadId"] == thread
         if scenario != "stall-after-response":
             notify("turn/started", turn={"id": turn_id})
         if scenario == "stall":
@@ -515,6 +769,10 @@ while True:
             items.append({"id": "final", "type": "agentMessage", "phase": "final_answer", "text": " 最终答复 "})
         notify("item/completed", item={"type": "agentMessage", "text": " " if scenario == "empty" else " reply "})
         items.append({"type": "agentMessage", "text": " " if scenario == "empty" else "reply"})
+        turns = history(thread)
+        turns.append({"id": turn_id, "status": "completed",
+                      "items": [{"type": "userMessage", "content": p["input"]}, *items]})
+        history_file(thread).write_text(json.dumps(turns), encoding="utf-8")
         notify("thread/tokenUsage/updated", tokenUsage={"last": {"inputTokens": 8, "cachedInputTokens": 2,
                                                                 "outputTokens": 3, "reasoningOutputTokens": 1}})
         if scenario == "linger":
@@ -556,7 +814,74 @@ def fixture_repo(directory):
     fixture_git(directory, "read-tree", "-u", "-m", "HEAD")
 
 
-async def check_turns_and_v04(w, temp, manage):
+async def check_dashboard(w, temp, quota):
+    project = temp / "Desktop 项目"
+    fixture = temp / "state_5.sqlite"
+    before = fixture.read_bytes()
+    assert w.desktop_db_path() == fixture
+    groups = quota["project_groups"]
+    assert [g["project"] for g in groups] == ["Desktop fixture", "Straße"]
+    desktop, worker_group = groups
+    assert desktop["path"] == str(project) and not desktop["managed_by_worker"] and desktop["session_count"] == 2
+    ext, pinned = desktop["sessions"]
+    assert (ext["session_id"], ext["workdir"], ext["model"], ext["reasoning_effort"], ext["tokens_used"]) == (
+        DESKTOP_ID, str(project), "desktop-model", "high", 1410000)
+    assert pinned["session_id"] == PINNED_ID and pinned["tokens_used"] == 0 and pinned["read_only"] is None
+    merged, = worker_group["sessions"]
+    assert (merged["session_id"], merged["project"], merged["title"], merged["turns"], merged["read_only"]) == (
+        OLD_ID, "Straße", "", 1, True)
+    assert merged["managed_by_worker"] and merged["model"] == "old" and merged["tokens_used"] == 17
+    assert [s["session_id"] for s in quota["recent_sessions"]] == [OLD_ID]
+    assert w.set_session_model(DESKTOP_ID, "selected", "max")["session_id"] == DESKTOP_ID
+    assert w.app_set_session_model(DESKTOP_ID, reasoning_effort="") == {
+        "session_id": DESKTOP_ID, "model": "selected", "reasoning_effort": None}
+    with w.database() as db:
+        assert tuple(db.execute("SELECT model, reasoning_effort FROM session_prefs WHERE session_id=?",
+                                (DESKTOP_ID,)).fetchone()) == ("selected", "")
+        assert db.execute("SELECT 1 FROM sessions WHERE session_id=?", (DESKTOP_ID,)).fetchone() is None
+    refreshed = await w.app_refresh_quota()
+    updated = refreshed["project_groups"][0]["sessions"][0]
+    assert updated["model"] == "selected" and updated["reasoning_effort"] == "high"
+    with patch.dict(os.environ, CODEX_WORKER_DESKTOP_DB="none"):
+        assert w.desktop_db_path() is None
+        assert [g["project"] for g in w.dashboard_sessions()[1]] == ["Straße"]
+    await must_fail(asyncio.to_thread(w.set_session_model, str(uuid4()), "unknown"), "未知会话编号")
+    assert fixture.read_bytes() == before
+    passed("remaining quota summary, project grouping/dedup/filter, Desktop path normalization, tokens and persistent external preferences")
+
+    ctx = await w.get_session_context(DESKTOP_ID)
+    assert (ctx["model"], ctx["reasoning_effort"], ctx["tokens_used"], ctx["cwd"], ctx["total_turns"]) == (
+        "selected", "high", 1410000, str(project), 3)
+    first, second, third = ctx["turns"]
+    assert first["user_text"] == "first\nsecond" and first["assistant_text"] == "last"
+    assert first["commands_count"] == 2 and first["files_changed"] == ["x", "y"]
+    assert second["assistant_text"] == "final"
+    assert third["assistant_text"] == "r" * 4000 and third["user_text"] == "u" * 2000
+    assert third["files_changed"] == list(map(str, range(15)))
+    assert (await w.app_get_session_context(DESKTOP_ID, max_turns=2))["turns"] == [second, third]
+    await must_fail(w.get_session_context(DESKTOP_ID, 31), "max_turns")
+    check_links(ctx, project, DESKTOP_ID)
+    with patch.object(w, "open_protocol_url") as opener:
+        result = w.app_open_in_codex(session_id=DESKTOP_ID.upper())
+        assert result == {"opened": True, "url": ctx["desktop_chat_url"]}
+        opener.assert_called_once_with(ctx["desktop_chat_url"])
+        for target in (project, w.PROJECTS / "Straße"):
+            result = w.app_open_in_codex(project_path=str(target))
+            assert result["opened"] and parse_qs(urlsplit(result["url"]).query) == {"path": [str(target)]}
+            assert result["url"].startswith("codex://new?path=")
+            opener.assert_called_with(result["url"])
+        for args in ({"session_id": "not-a-uuid"}, {"project_path": str(temp)}):
+            try:
+                w.app_open_in_codex(**args)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"invalid protocol target accepted: {args}")
+        assert opener.call_count == 3
+    passed("thread/read turn selection, text priority and bounds, file/command summaries; protocol URL dispatch and rejection")
+
+
+async def check_turns(w, temp, manage):
     repo = temp / "external-target"
     fixture_repo(repo)
     manage("-RegisterProject", "Alias", "-ProjectPath", repo)
@@ -641,6 +966,8 @@ async def check_turns_and_v04(w, temp, manage):
             dumped = json.dumps(q1, ensure_ascii=False)
             assert SENTINEL_EMAIL not in dumped and q1["workspace_name"] == "LabWorkspace"
             assert q1["plan_type"] == "plus" and q1["warning"] == "high"
+            assert q1["summary_line"] == "5 小时窗口剩余 14%，7 天窗口剩余 70%"
+            assert q1["warning_message"] == f"GPT 剩余额度偏低：{q1['summary_line']}。"
             assert q1["credits"]["reset_credits_available"] == 2 and q1["credits"]["balance"] == "12.50"
             assert len(q1["daily_usage"]) == 14 and q1["daily_usage"][0]["date"] == "2026-11-07"
             assert q1["daily_usage"][-1] == {"date": "2026-11-20", "tokens": 20000}
@@ -649,12 +976,15 @@ async def check_turns_and_v04(w, temp, manage):
             assert [m["id"] for m in models_pub] == ["gpt-6.2-astra", "gpt-6.2-sol"]
             assert "max" in models_pub[0]["supported_reasoning_efforts"] and "ultra" in models_pub[0]["supported_reasoning_efforts"]
             assert [m["id"] for m in models_all] == ["gpt-6.2-astra", "gpt-hidden", "gpt-6.2-sol"]
+            assert q1["available_models"] == models_pub
+            await check_dashboard(w, temp, q1)
 
             # CLI path switch triggers clean respawn of ControlClient
             active_cli = cli_token_2
             scenario = "quota-unknown"
             q_unk = await w.app_refresh_quota(include_usage=False)
             assert len(calls) == 3 and q_unk["ordinary_usage_allowed"] is None and q_unk["primary_window"] is None
+            assert q_unk["summary_line"] == "窗口剩余额度未知"
             scenario = "cursor-loop"
             assert len(await w.list_models()) == 2
             await w.aclose_control()
@@ -738,10 +1068,10 @@ async def check_turns_and_v04(w, temp, manage):
             (tree / "pre-existing.txt").write_text("dirty")
             resumed = await w.continue_task(thread, "write", False, "ultra")
             assert requests("project/list") == [{"cursor": None}, {"cursor": "page2"}] and not requests("project/create")
-            assert requests("thread/resume") == [{**common, "sandbox": "workspace-write", "developerInstructions": w.GUIDANCE,
+            assert requests("thread/resume") == [{**common, "sandbox": "workspace-write", "developerInstructions": w.GUIDANCE, "model": "example-model",
                                                   "excludeTurns": True, "threadId": thread}]
             assert requests("thread/metadata/update") == [{"threadId": thread, "projectId": project_id}]
-            assert requests("turn/start") == [{**common, "threadId": thread, "effort": "ultra",
+            assert requests("turn/start") == [{**common, "threadId": thread, "effort": "ultra", "model": "example-model",
                                                "sandboxPolicy": {"type": "workspaceWrite", "networkAccess": False,
                                                                  "writableRoots": [str(tree)]},
                                                "input": [{"type": "text", "text": "write"}]}]
@@ -824,12 +1154,63 @@ async def check_turns_and_v04(w, temp, manage):
             err = await must_fail(w.continue_task(thread, "check", True), thread)
             assert "a.txt" in err and "fixture failed" in err
             assert not requests("thread/metadata/update")
-            scenario = "json-writer"
             for scenario in ("json-writer", "writer", "interrupted"):
-                err = await must_fail(w.continue_task(thread, "check"), "请关闭或切走")
+                err = await must_fail(w.continue_task(thread, "check", fork_on_conflict=scenario != "json-writer"), "请关闭或切走")
                 assert "start_task" in err and requests("thread/resume")[0]["sandbox"] == "workspace-write"
+                assert not requests("thread/fork")
                 if scenario == "interrupted":
                     assert "Turn interrupted" in err
+
+            scenario = "events"
+            assert w.set_session_model(thread, model="preferred")["reasoning_effort"] == "ultra"
+            assert w.app_set_session_model(thread, reasoning_effort="high")["model"] == "preferred"
+            resumed = await w.continue_task(thread, "remember source history")
+            assert resumed["session_id"] == thread and resumed["forked_from"] is None
+            turn, = requests("turn/start")
+            assert (turn["model"], turn["effort"]) == ("preferred", "high")
+            source_record = w.saved_session(thread)
+            passed("both preference tools persist partial changes; resume inherits model and reasoning effort")
+
+            scenario = "json-writer"
+            count = len(calls)
+            auto = await w.continue_task(thread, "continue on child")
+            child = auto["session_id"]
+            assert len(calls) == count + 1 and requests("thread/resume") and not requests("thread/start")
+            assert auto["forked_from"] == thread and child != thread and auto["turns"] == 1 and auto["reply"] == "reply"
+            fork, = requests("thread/fork")
+            assert fork == {**requests("thread/resume")[0], "ephemeral": False}
+            assert requests("thread/name/set") == [{"threadId": child, "name": source_record["title"] + " · 续"}]
+            assert requests("thread/metadata/update") == [{"threadId": child, "projectId": project_id}]
+            turn, = requests("turn/start")
+            assert (turn["threadId"], turn["model"], turn["effort"]) == (child, "preferred", "high")
+            assert w.saved_session(child)["forked_from"] == thread and w.saved_session(thread) == source_record
+            check_links(auto, tree, child)
+            passed("writer -32600 forks on the same connection, preserves source and lineage; opt-out retains diagnostics")
+
+            scenario = "events"
+            read_fork = await w.fork_task(thread, "inspect", read_only=True, title="只读分叉")
+            assert read_fork["read_only"] and not requests("thread/resume")
+            assert requests("thread/fork")[0]["sandbox"] == "read-only"
+            assert requests("turn/start")[0]["effort"] == "high"
+            branch = await w.fork_task(read_fork["session_id"], "implement", read_only=False, worktree="fork-test",
+                                       model="branch-model", reasoning_effort="medium")
+            branch_dir = w.worktree_parent(repo) / "fork-test"
+            assert branch_dir.is_dir() and branch["workdir"] == str(branch_dir) and not branch["read_only"]
+            assert branch["forked_from"] == read_fork["session_id"] and branch["turns"] == 1
+            branch_row = w.saved_session(branch["session_id"])
+            assert (branch_row["title"], branch_row["preferred_model"], branch_row["preferred_effort"]) == (
+                "只读分叉 · 分叉", "branch-model", "medium")
+            turn, = requests("turn/start")
+            assert (turn["model"], turn["effort"], turn["sandboxPolicy"]["writableRoots"]) == (
+                "branch-model", "medium", [str(branch_dir)])
+            check_links(branch, branch_dir, branch["session_id"])
+            for sid, expected in ((child, ["remember source history", "continue on child"]),
+                                  (branch["session_id"], ["remember source history", "inspect", "implement"])):
+                context = await w.get_session_context(sid, max_turns=len(expected))
+                assert [item["user_text"] for item in context["turns"]] == expected
+            await w.aclose_control()
+            passed("explicit fork inherits conversation history, changes permissions/model/effort and creates a same-project worktree")
+
             scenario = "stderr"
             err = await must_fail(w.continue_task(thread, "x" * 100_000), "END-OF-STDERR")
             assert "discard-this-prefix" not in err and err.endswith("END-OF-STDERR".rjust(4096, "x"))
@@ -876,9 +1257,47 @@ async def call(client, name, args=None):
     return json.loads(result.content[0].text)
 
 
-async def check_transport(entry, env, w, temp, live):
+@asynccontextmanager
+async def verified_stdio(server):
+    async with AsyncExitStack() as stack:
+        try:
+            streams = await stack.enter_async_context(stdio_client(server))
+        except (PermissionError, NotImplementedError) as exc:
+            if sys.platform != "win32" or isinstance(exc, PermissionError) and exc.winerror != 5:
+                raise
+            # Restricted Windows tokens can use anonymous pipes. Keep the SDK's JSON-RPC
+            # framing and ClientSession, with its stream reader attached to the child's stdout.
+            proc = stack.enter_context(subprocess.Popen(
+                [server.command, *server.args], cwd=server.cwd, env=server.env,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding=server.encoding,
+                creationflags=subprocess.CREATE_NO_WINDOW))
+            streams = await stack.enter_async_context(stdio_server(anyio.wrap_file(proc.stdout),
+                                                                  anyio.wrap_file(proc.stdin)))
+            try:
+                yield streams
+            finally:
+                await streams[1].aclose()
+                proc.stdin.close()
+                try:
+                    await asyncio.to_thread(proc.wait, timeout=10)
+                except subprocess.TimeoutExpired:
+                    import worker
+                    await asyncio.to_thread(worker.kill_tree, proc)
+                    raise
+            return
+        yield streams
+
+
+async def check_transport(entry, env, w, temp, live, panel_js):
     child_env = dict(env)
+    worker_args = entry["args"]
     if not live:
+        # Exercise resources/read over stdio without loading the bundled SDK. The worker source is identical.
+        bundle = temp / "stdio-bundle"
+        bundle.mkdir()
+        shutil.copyfile(HERE / "worker.py", bundle / "worker.py")
+        (bundle / "quota_app.html").write_text('<script type="module">\n' + panel_js + '\n</script>', encoding="utf-8")
+        worker_args = [str(bundle / "worker.py") if Path(arg) == HERE / "worker.py" else arg for arg in worker_args]
         fake_py = temp / "fake_cli_script.py"
         fake_py.write_text(FAKE_CLI, encoding="utf-8")
         fake_cmd = temp / "fake_codex.cmd"
@@ -887,11 +1306,16 @@ async def check_transport(entry, env, w, temp, live):
             encoding="utf-8",
         )
         child_env["CODEX_WORKER_CLI"] = str(fake_cmd)
-    transport = StdioServerParameters(command=entry["command"], args=entry["args"], env=child_env)
-    async with stdio_client(transport) as (reader, writer), ClientSession(reader, writer) as client:
+    transport = StdioServerParameters(command=entry["command"], args=worker_args, env=child_env)
+    async with verified_stdio(transport) as (reader, writer), ClientSession(reader, writer) as client:
         await client.initialize()
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-        assert set(tools) == ALL_TOOLS
+        assert len(tools) == 18 and set(tools) == ALL_TOOLS
+        visibility = {name: (tool.meta or {}).get("ui", {}).get("visibility", ["model", "app"])
+                      for name, tool in tools.items()}
+        assert {name for name, roles in visibility.items() if "model" in roles} == MODEL_TOOLS
+        assert {name for name, roles in visibility.items() if roles == ["app"]} == PANEL_ONLY
+        assert tools["continue_task"].inputSchema["properties"]["fork_on_conflict"]["default"] is True
         assert all("ctx" not in tool.inputSchema["properties"] for tool in tools.values())
         open_meta = tools["open_codex_quota"].meta or {}
         assert open_meta["ui"]["resourceUri"] == w.QUOTA_URI
@@ -925,7 +1349,7 @@ async def check_transport(entry, env, w, temp, live):
         assert json.loads(raw_quota.content[0].text)["summary_line"] == raw_quota.structuredContent["summary_line"]
         models_live_or_fake = await call(client, "list_models", {})
         assert models_live_or_fake and "supported_reasoning_efforts" in models_live_or_fake[0]
-        passed("stdio MCP 12-tool schemas, _meta entrypoints, ui:// resource, structuredContent and lock probe")
+        passed("stdio MCP 18-tool schemas (14 model-visible, 4 panel-only), entrypoints, ui:// resource, structuredContent and lock probe")
 
         if not live:
             return
@@ -1000,7 +1424,7 @@ async def check_history(entry, env, temp, name):
         src.backup(db)
     transport = StdioServerParameters(command=entry["command"], args=entry["args"],
                                       env={**env, "CODEX_WORKER_STATE_DIR": str(dest)})
-    async with stdio_client(transport) as (reader, writer), ClientSession(reader, writer) as client:
+    async with verified_stdio(transport) as (reader, writer), ClientSession(reader, writer) as client:
         await client.initialize()
         records = await call(client, "list_sessions", {"project": name})
         assert records, f"No recorded sessions for {name}"
@@ -1029,11 +1453,12 @@ def test_directory():
 async def verify(live, history_project):
     entry = configuration()
     inherited = {**os.environ, **entry.get("env", {})}
-    check_plugin_bundle()
+    panel_js = check_plugin_bundle()
     with test_directory() as temp:
         env = {**inherited, "CODEX_WORKER_PROJECTS_DIR": str(temp / "projects"),
                "CODEX_WORKER_STATE_DIR": str(temp / "state"),
-               "CODEX_WORKER_PROJECTS_FILE": str(temp / "config/projects.json")}
+               "CODEX_WORKER_PROJECTS_FILE": str(temp / "config/projects.json"),
+               "CODEX_WORKER_DESKTOP_DB": str(desktop_fixture(temp))}
         sys.path.insert(0, str(HERE))
         with patch.dict(os.environ, env):
             import worker as w
@@ -1041,12 +1466,21 @@ async def verify(live, history_project):
                 old_database(w)
                 check_cli(w, temp)
                 manage = check_installer(w, temp, env)
-                await check_turns_and_v04(w, temp, manage)
-                await check_transport(entry, env, w, temp, live)
+                await check_turns(w, temp, manage)
+                await check_transport(entry, env, w, temp, live, panel_js)
             finally:
                 await w.aclose_control()
         if history_project:
             await check_history(entry, inherited, temp, history_project)
+    assert not temp.exists()
+    passed("temporary CLI, Desktop fixture, worktrees and test profiles removed")
+
+
+def verification_loop():
+    try:
+        return asyncio.new_event_loop()
+    except PermissionError:
+        return asyncio.SelectorEventLoop()
 
 
 if __name__ == "__main__":
@@ -1054,7 +1488,4 @@ if __name__ == "__main__":
     parser.add_argument("--live", action="store_true", help="Also run authenticated Codex RPCs / turns")
     parser.add_argument("--project", help="Verify existing session links using a read-only database snapshot")
     options = parser.parse_args()
-    try:
-        asyncio.run(verify(options.live, options.project))
-    except PermissionError:
-        asyncio.run(verify(options.live, options.project), loop_factory=asyncio.SelectorEventLoop)
+    asyncio.run(verify(options.live, options.project), loop_factory=verification_loop)

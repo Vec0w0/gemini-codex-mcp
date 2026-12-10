@@ -1,8 +1,8 @@
 {
   "name": "codex-worker",
   "displayName": "Gemini Codex MCP",
-  "description": "在 Antigravity 中由 Gemini 主控调度本机 Codex CLI / Desktop 协作开发、代码审查、Git 工作树并行与 GPT 实时额度监控面板。",
-  "version": "0.4.0",
+  "description": "在 Antigravity 中由 Gemini 调度本机 Codex CLI / Desktop 协作开发、代码审查与 Git 工作树并行。交互式项目会话面板显示 GPT 剩余额度，支持查看上下文与切换模型，桌面写锁冲突时自动分叉续接。",
+  "version": "0.5.0",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/Vec0w0/gemini-codex-mcp",
   "suggestedPrompts": [

@@ -191,47 +191,26 @@
   .fill.warn { background: linear-gradient(90deg, #f59e0b, #fb923c); }
   .fill.err { background: linear-gradient(90deg, #ef4444, #f43f5e); }
   .reset-meta {
-    display: flex;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 4px;
-    font-size: 11px;
-    color: var(--text-secondary);
-    font-variant-numeric: tabular-nums;
+    display: flex; justify-content: space-between;
+    flex-wrap: wrap; gap: 4px;
+    font-size: 11px; color: var(--text-secondary); font-variant-numeric: tabular-nums;
   }
-  .kpis {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-    gap: 8px;
-  }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
   .kpi {
-    background: var(--bg-primary);
-    border: 1px solid var(--border-primary);
+    background: var(--bg-primary); border: 1px solid var(--border-primary);
     border-radius: 9px;
     padding: 8px 10px;
   }
-  .kpi-k { font-size: 11px; color: var(--text-secondary); }
+  .kpi-k, .session-sub { font-size: 11px; color: var(--text-secondary); }
   .kpi-v { font-size: 15px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
-  .bars {
-    display: flex;
-    align-items: flex-end;
-    gap: 4px;
-    height: 68px;
-    padding-top: 8px;
-  }
+  .bars { display: flex; align-items: flex-end; gap: 4px; height: 68px; padding-top: 8px; }
   .bar-col {
-    flex: 1;
-    min-width: 0;
-    height: 100%;
-    display: flex;
-    flex-direction: column;
-    justify-content: flex-end;
-    align-items: center;
-    gap: 3px;
+    flex: 1; min-width: 0; height: 100%;
+    display: flex; flex-direction: column;
+    justify-content: flex-end; align-items: center; gap: 3px;
   }
   .bar {
-    width: 100%;
-    min-height: 3px;
+    width: 100%; min-height: 3px;
     border-radius: 4px 4px 2px 2px;
     background: linear-gradient(180deg, var(--accent), var(--accent-2));
     opacity: 0.88;
@@ -239,48 +218,69 @@
   }
   .bar-col:hover .bar { opacity: 1; }
   .bar-lbl {
-    font-size: 9px;
-    color: var(--text-tertiary);
+    font-size: 9px; color: var(--text-tertiary);
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 100%;
+    overflow: hidden; text-overflow: ellipsis; max-width: 100%;
   }
-  .sessions {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .session-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 7px 9px;
-    border-radius: 8px;
-    background: var(--bg-primary);
-    border: 1px solid var(--border-primary);
-    font-size: 12px;
-  }
-  .session-main {
+  [hidden] { display: none !important; }
+  #quotaSummary { display: contents; }
+  .sessions { display: grid; gap: 6px; min-width: 0; }
+  .session-item, .project-group {
+    padding: 8px; border: 1px solid var(--border-primary);
+    border-radius: 8px; background: var(--bg-primary);
     min-width: 0;
-    flex: 1;
   }
-  .session-title {
-    font-weight: 600;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  .session-row, .session-item, .project-head, .project-toolbar, .row-actions {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
   }
-  .session-sub {
-    font-size: 11px;
-    color: var(--text-secondary);
+  .project-toolbar { justify-content: space-between; align-items: baseline; }
+  .project-toolbar h2 { font-size: 14px; margin: 0 0 4px; }
+  .project-toolbar button, .row-actions button { font-size: 11px; padding: 4px 7px; }
+  .scope button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+  .project-list { display: grid; gap: 8px; }
+  .project-toggle, .session-link {
+    flex: 1; min-width: 0; border-color: transparent; text-align: left;
+    padding: 6px; background: transparent; line-height: 1.45;
   }
-  .empty {
-    padding: 18px;
-    text-align: center;
-    color: var(--text-secondary);
-    font-size: 12px;
+  .project-toggle { flex-wrap: wrap; }
+  .project-name { font-weight: 700; overflow-wrap: anywhere; }
+  .project-toggle:hover, .session-link:hover { background: var(--bg-secondary); border-color: var(--accent); }
+  button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .project-group > .sessions { margin-top: 6px; border-top: 1px solid var(--border-primary); }
+  .session-card { min-width: 0; border-bottom: 1px solid var(--border-primary); padding: 5px 0; }
+  .session-card:last-child { border-bottom: 0; }
+  .session-main, .session-link { min-width: 0; flex: 1 1 150px; }
+  .session-link { display: grid; gap: 4px; }
+  .session-title { font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+  .session-item .session-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .session-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+  .row-actions { min-width: 0; }
+  .row-actions select {
+    max-width: min(145px, 100%); padding: 4px; border-radius: 6px;
+    background: var(--bg-primary); color: var(--text-primary);
+    font: inherit; font-size: 11px;
+    border: 1px solid var(--border-primary);
+  }
+  .row-actions select:disabled { opacity: .65; }
+  .feedback { font-size: 12px; color: var(--ok); overflow-wrap: anywhere; }
+  .feedback:empty { display: none; }
+  .feedback.error { color: var(--err); }
+  .context-drawer {
+    margin: 6px 0 3px;
+    padding: 10px; border-radius: 8px;
+    background: var(--bg-secondary); border-left: 2px solid var(--accent);
+  }
+  .context-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .context-meta, .turn-meta { margin: 6px 0; font-size: 11px; color: var(--text-secondary); overflow-wrap: anywhere; }
+  .turn-list { max-height: 330px; overflow: auto; overscroll-behavior: contain; }
+  .turn-card { margin-top: 6px; padding: 8px 10px; border: 1px solid var(--border-primary); border-radius: 6px; }
+  .turn-card p { margin: 3px 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .turn-card strong { font-size: 11px; }
+  .turn-card ul { margin: 4px 0 0; padding-inline-start: 20px; }
+  .empty { padding: 18px; text-align: center; color: var(--text-secondary); font-size: 12px; }
+  @media (max-width: 540px) {
+    .row-actions { width: 100%; }
+    .project-head > button:last-child { padding-inline: 5px; }
   }
 </style>
 </head>
@@ -408,11 +408,19 @@ const state = {
   autoRefresh: true,
   canMessage: false,
   canRefresh: false,
+  groups: [],
+  models: [],
+  workerOnly: false,
+  expandedProjects: new Map(),
+  contexts: Object.create(null),
+  preferences: new Map(),
+  feedback: null,
 };
 
 const root = document.getElementById("root");
 let pollTimer = null;
 let fallbackTimer = null;
+let feedbackTimer = null;
 let sequence = 0;
 let inputSequence = 0;
 let appliedSequence = -1;
@@ -427,7 +435,7 @@ function fmtTokens(n) {
   if (n == null || Number.isNaN(Number(n))) return "—";
   const v = Number(n);
   if (v >= 1e9) return (v / 1e9).toFixed(2) + "B";
-  if (v >= 1e6) return (v / 1e6).toFixed(1) + "M";
+  if (v >= 1e6) return (v / 1e6).toFixed(2) + "M";
   if (v >= 1e3) return (v / 1e3).toFixed(1) + "K";
   return String(v);
 }
@@ -459,23 +467,23 @@ function fmtPercent(value) {
   return value == null ? "—" : `${value}%`;
 }
 
-function levelClass(usedPercent, blocked) {
-  if (usedPercent == null) return "";
-  if (blocked || usedPercent >= 85) return "err";
-  if (usedPercent >= 65) return "warn";
+function levelClass(rem, blocked) {
+  if (rem == null) return "";
+  if (blocked || rem <= 15) return "err";
+  if (rem <= 35) return "warn";
   return "ok";
 }
 
 function unwrapResult(result) {
   if (!result) return null;
   if (result.isError) {
-    const msg = result.content?.[0]?.text || "读取额度失败";
+    const msg = result.content?.[0]?.text || "工具调用失败";
     throw new Error(msg);
   }
   const sc = result.structuredContent;
   if (sc && typeof sc === "object") {
     if (sc.result && typeof sc.result === "object" && !Array.isArray(sc.result)) return sc.result;
-    if ("primary_window" in sc || "plan_type" in sc || "summary_line" in sc) return sc;
+    if (Object.keys(sc).length) return sc;
   }
   const txt = result.content?.[0]?.text;
   if (txt) {
@@ -490,7 +498,7 @@ function renderWindowCard(win, fallbackTitle, blocked) {
   }
   const used = percent(win.used_percent);
   const rem = percent(win.remaining_percent);
-  const cls = levelClass(used, blocked && used >= 100);
+  const cls = levelClass(rem, blocked);
   const mins = win.window_mins ? `${Math.round(win.window_mins / 60)}h` : "";
   return `
     <div class="card">
@@ -499,15 +507,315 @@ function renderWindowCard(win, fallbackTitle, blocked) {
         ${mins ? `<span class="badge">${esc(mins)}</span>` : ""}
       </div>
       <div class="pct-row">
-        <span class="pct-main">已用 ${fmtPercent(used)}</span>
-        <span class="pct-sub">剩余 ${fmtPercent(rem)}</span>
+        <span class="pct-main">剩余 ${fmtPercent(rem)}</span>
+        <span class="pct-sub">已用 ${fmtPercent(used)}</span>
       </div>
-      <div class="track"><div class="fill ${cls}" style="width:${used ?? 0}%"></div></div>
+      <div class="track"><div class="fill ${cls}" style="width:${rem ?? 0}%"></div></div>
       <div class="reset-meta">
         <span data-countdown="${esc(win.resets_at || "")}">${esc(fmtCountdown(win.resets_at))}</span>
         <span>${win.resets_at ? "重置于 " + esc(fmtClock(win.resets_at)) : ""}</span>
       </div>
     </div>`;
+}
+
+function groupKey(group) {
+  return group.key ?? group.path ?? group.project;
+}
+
+function projectGroups(data) {
+  if (Array.isArray(data.project_groups)) return data.project_groups;
+  const groups = new Map();
+  for (const session of data.recent_sessions || []) {
+    const name = session.project || "未知项目";
+    if (!groups.has(name)) {
+      groups.set(name, { key: name, project: name, path: session.workdir || "", sessions: [],
+        managed_by_worker: false, locked: false, latest_updated_utc: "" });
+    }
+    const group = groups.get(name);
+    group.sessions.push(session);
+    group.session_count = group.sessions.length;
+    group.managed_by_worker ||= session.managed_by_worker !== false;
+    group.locked ||= Boolean(session.locked);
+    if ((session.updated_utc || "") > group.latest_updated_utc) {
+      group.latest_updated_utc = session.updated_utc;
+      group.path = session.workdir || group.path;
+    }
+  }
+  return [...groups.values()].sort((a, b) => b.latest_updated_utc.localeCompare(a.latest_updated_utc));
+}
+
+function visibleGroups() {
+  return state.groups.filter(group => !state.workerOnly || group.managed_by_worker);
+}
+
+function optionsForEffort(model) {
+  const supported = state.models.find(item => item.id === model)?.supported_reasoning_efforts;
+  return supported?.length ? supported : ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+}
+
+function option(value, label, selected) {
+  return `<option value="${esc(value)}"${value === selected ? " selected" : ""}>${esc(label)}</option>`;
+}
+
+function sessionMarkup(s) {
+  const id = s.session_id;
+  const pref = state.preferences.get(id) || s;
+  const model = pref.model || "";
+  const effort = pref.reasoning_effort || "";
+  const modelOptions = [option("", "默认模型", model)];
+  for (const entry of state.models) {
+    modelOptions.push(option(entry.id, entry.display_name || entry.id, model));
+  }
+  if (model && !state.models.some(entry => entry.id === model)) modelOptions.push(option(model, model, model));
+  const efforts = optionsForEffort(model);
+  const selectedEffort = efforts.includes(effort) ? effort : "";
+  const effortOptions = [option("", "默认档位", selectedEffort), ...efforts.map(e => option(e, e, selectedEffort))];
+  const disabled = state.canRefresh ? "" : " disabled";
+  const disablePref = pref.saving ? " disabled" : disabled;
+  const open = Boolean(state.contexts[id]?.open);
+  const details = [
+    s.turns == null ? "" : `${esc(s.turns)} 轮`,
+    s.read_only == null ? "" : s.read_only ? "只读" : "可写",
+    s.tokens_used == null ? "" : `${esc(fmtTokens(s.tokens_used))} tok`,
+    esc((s.updated_utc || "").replace("T", " ").slice(5, 16)),
+  ].filter(Boolean).join(" · ");
+  return `<button type="button" class="session-link" data-action="open-session"${disabled}
+      title="点击在 Codex 桌面版中打开并显示该会话">
+      <span class="session-title">${esc(s.title || id)}</span>
+      <span class="session-sub">${details}
+        ${s.forked_from ? `<span class="badge" title="来源：${esc(s.forked_from)}">分叉续接</span>` : ""}
+        ${s.locked ? '<span class="badge warn">执行中</span>' : ""}
+      </span></button>
+    <div class="row-actions">
+      <select aria-label="会话模型" data-action="model"${disablePref}>${modelOptions.join("")}</select>
+      <select aria-label="推理档位" data-action="effort"${disablePref}>${effortOptions.join("")}</select>
+      <button type="button" data-action="context" aria-expanded="${open}"${disabled}>📖 上下文</button>
+      <button type="button" data-action="open-session"${disabled}>↗ 打开</button>
+    </div>`;
+}
+
+function contextMarkup(entry) {
+  const data = entry.data;
+  const turns = data?.turns || [];
+  const cards = turns.map((turn, i) => {
+    const files = turn.files_changed || [];
+    return `<article class="turn-card">
+      <div class="turn-meta">第 ${esc(data.total_turns - turns.length + i + 1)} 轮</div>
+      <strong>👤 用户</strong><p>${esc(turn.user_text || "—")}</p>
+      <strong>🤖 Codex</strong><p>${esc(turn.assistant_text || "—")}</p>
+      <div class="turn-meta">执行命令 ${esc(turn.commands_count ?? 0)} 次 · 修改文件 ${esc(files.length)} 个
+        ${files.length ? `<ul>${files.map(path => `<li>${esc(path)}</li>`).join("")}</ul>` : ""}
+      </div></article>`;
+  }).join("");
+  return `<div class="context-head"><strong>会话上下文</strong>
+      <button type="button" data-action="refresh-context"${entry.loading || !state.canRefresh ? " disabled" : ""}>${
+        entry.loading ? "读取中…" : "↻ 刷新上下文"}</button></div>
+    ${entry.error ? `<div class="feedback error" role="alert">${esc(entry.error)}</div>` : ""}
+    ${data ? `<div class="context-meta">工作目录 ${esc(data.cwd || "—")}<br>
+      共 ${esc(data.total_turns)} 轮 · Token 用量 ${esc(fmtTokens(data.tokens_used))}
+      ${data.forked_from ? `<br>分叉来源 ${esc(data.forked_from)}` : ""}</div>
+      <div class="turn-list">${cards || '<div class="empty">暂无对话轮次</div>'}</div>` : ""}`;
+}
+
+function setMarkup(node, markup) {
+  if (node.renderedMarkup === markup) return;
+  node.innerHTML = markup;
+  node.renderedMarkup = markup;
+}
+
+// Preserve existing drawer nodes and their scroll positions when projects or sessions move.
+function syncRows(parent, items, keyOf, create, update) {
+  const existing = new Map(Array.from(parent.children, node => [node.dataset.key, node]));
+  let next = parent.firstElementChild;
+  for (const item of items) {
+    const key = keyOf(item);
+    const node = existing.get(key) || create();
+    existing.delete(key);
+    node.dataset.key = key;
+    if (node !== next) parent.insertBefore(node, next);
+    next = node.nextElementSibling;
+    update(node, item);
+  }
+  existing.forEach(node => node.remove());
+}
+
+function createSession() {
+  const row = document.createElement("article");
+  row.className = "session-card";
+  row.innerHTML = '<div class="session-row"></div><div class="context-drawer" hidden></div>';
+  return row;
+}
+
+function updateSession(row, session) {
+  const [controls, drawer] = row.children;
+  setMarkup(controls, sessionMarkup(session));
+  const entry = state.contexts[session.session_id];
+  drawer.hidden = !entry?.open;
+  if (!drawer.hidden) setMarkup(drawer, contextMarkup(entry));
+}
+
+function createGroup() {
+  const node = document.createElement("section");
+  node.className = "project-group";
+  node.innerHTML = '<div class="project-head"></div><div class="sessions" hidden></div>';
+  return node;
+}
+
+function updateGroup(node, group) {
+  const [header, list] = node.children;
+  const open = state.expandedProjects.get(groupKey(group));
+  setMarkup(header, `<button type="button" class="project-toggle" data-action="project" aria-expanded="${open}"
+        title="${esc(group.path)}"><span aria-hidden="true">${open ? "▼" : "▶"}</span>
+      <span class="project-name">${esc(group.project)}</span>
+      <span class="badge">${esc(group.session_count ?? group.sessions.length)} 个会话</span>
+      <span class="badge">${group.managed_by_worker ? "协作" : "桌面"}</span>
+      <span class="badge ${group.locked ? "warn" : ""}">${group.locked ? "执行中" : "空闲"}</span></button>
+    <button type="button" data-action="open-project"${!state.canRefresh || !group.path ? " disabled" : ""}>↗ 打开项目</button>`);
+  list.hidden = !open;
+  if (open) syncRows(list, group.sessions, s => s.session_id, createSession, updateSession);
+}
+
+function renderProjects() {
+  const panel = document.getElementById("projectPanel");
+  if (!panel) return;
+  panel.hidden = !state.includeUsage;
+  if (panel.hidden) return;
+  const hasDesktop = state.groups.some(g => !g.managed_by_worker);
+  const scope = panel.querySelector(".scope");
+  scope.hidden = !hasDesktop;
+  for (const btn of scope.children) {
+    btn.setAttribute("aria-pressed", String(state.workerOnly === (btn.dataset.action === "worker-only")));
+  }
+  const visible = visibleGroups();
+  syncRows(panel.querySelector(".project-list"), visible, groupKey, createGroup, updateGroup);
+  panel.querySelector(".empty-projects").hidden = visible.length > 0;
+  renderFeedback();
+}
+
+function renderFeedback() {
+  const status = document.getElementById("projectFeedback");
+  if (status) {
+    status.className = state.feedback?.error ? "feedback error" : "feedback";
+    status.textContent = state.feedback?.text || "";
+  }
+}
+
+function feedback(text, error = false) {
+  state.feedback = { text, error };
+  renderFeedback();
+  clearTimeout(feedbackTimer);
+  feedbackTimer = setTimeout(() => { state.feedback = null; renderFeedback(); }, error ? 8000 : 4000);
+}
+
+async function callPanelTool(name, args) {
+  const data = unwrapResult(await app.callServerTool({ name, arguments: args }));
+  if (!data) throw new Error("工具未返回结果。");
+  return data;
+}
+
+async function loadContext(id, entry) {
+  if (entry.loading) return;
+  entry.loading = true;
+  entry.error = "";
+  renderProjects();
+  try {
+    const data = await callPanelTool("app_get_session_context", { session_id: id, max_turns: 10 });
+    if (data.session_id !== id || !Array.isArray(data.turns)) throw new Error("上下文结果无效。");
+    entry.data = data;
+  } catch (err) {
+    entry.error = "读取上下文失败：" + (err?.message || String(err));
+  } finally {
+    entry.loading = false;
+    renderProjects();
+  }
+}
+
+async function onProjectClick(event) {
+  const control = event.target.closest("[data-action]");
+  if (!control) return;
+  event.stopPropagation();
+  const action = control.dataset.action;
+  const key = control.closest(".project-group")?.dataset.key;
+  const id = control.closest(".session-card")?.dataset.key;
+  if (action === "project") {
+    state.expandedProjects.set(key, !state.expandedProjects.get(key));
+  } else if (action === "expand" || action === "collapse") {
+    for (const group of visibleGroups()) state.expandedProjects.set(groupKey(group), action === "expand");
+  } else if (action === "all-projects" || action === "worker-only") {
+    state.workerOnly = action === "worker-only";
+  } else if (action === "context" || action === "refresh-context") {
+    const entry = state.contexts[id] ??= { open: false, loading: false, data: null, error: "" };
+    entry.open = action === "refresh-context" || !entry.open;
+    if (entry.open && !entry.loading && (!entry.data || action === "refresh-context")) {
+      return loadContext(id, entry);
+    }
+  } else if (action === "open-project" || action === "open-session") {
+    const args = action === "open-session" ? { session_id: id }
+      : { project_path: state.groups.find(group => groupKey(group) === key).path };
+    try {
+      const result = await callPanelTool("app_open_in_codex", args);
+      if (!result.opened) throw new Error("桌面版未确认打开。");
+      feedback(action === "open-session" ? "已在 Codex 唤起会话" : "已在 Codex 唤起项目");
+    } catch (err) {
+      feedback("打开失败：" + (err?.message || String(err)), true);
+    }
+    return;
+  } else {
+    return;
+  }
+  renderProjects();
+}
+
+async function onPreferenceChange(event) {
+  const select = event.target;
+  if (select.dataset.action !== "model" && select.dataset.action !== "effort") return;
+  event.stopPropagation();
+  const row = select.closest(".session-card");
+  const id = row.dataset.key;
+  const previous = state.preferences.get(id);
+  if (previous?.saving) return;
+  const model = row.querySelector('[data-action="model"]').value;
+  let effort = row.querySelector('[data-action="effort"]').value;
+  if (select.dataset.action === "model" && !optionsForEffort(model).includes(effort)) effort = "";
+  const edit = { model, reasoning_effort: effort, saving: true };
+  state.preferences.set(id, edit);
+  renderProjects();
+  try {
+    const saved = await callPanelTool("app_set_session_model", { session_id: id, model, reasoning_effort: effort });
+    if (saved.session_id !== id) throw new Error("保存结果的会话编号不匹配。");
+    edit.model = saved.model || "";
+    edit.reasoning_effort = saved.reasoning_effort || "";
+    edit.saving = false;
+    // Earlier quota reads may still be in flight. Only a newer read can replace this edit.
+    edit.after = sequence;
+    feedback("✓ 已保存");
+  } catch (err) {
+    if (previous) state.preferences.set(id, previous);
+    else state.preferences.delete(id);
+    feedback("保存失败：" + (err?.message || String(err)), true);
+  }
+  renderProjects();
+}
+
+function mountDashboard() {
+  root.innerHTML = `<div id="quotaSummary"></div>
+    <section class="card" id="projectPanel" aria-labelledby="projectHeading">
+      <div class="project-toolbar">
+        <div><h2 id="projectHeading">项目与 Codex 会话（点击会话跳转 Codex）</h2>
+          <div class="controls scope" role="group" aria-label="项目范围">
+            <button type="button" data-action="all-projects">全部项目</button>
+            <button type="button" data-action="worker-only">仅协作项目</button></div></div>
+        <div class="controls">
+          <button type="button" data-action="expand">全部展开</button>
+          <button type="button" data-action="collapse">全部收起</button></div>
+      </div>
+      <div id="projectFeedback" class="feedback" role="status" aria-live="polite"></div>
+      <div class="empty empty-projects" hidden>当前范围暂无会话</div>
+      <div class="project-list"></div>
+    </section>`;
+  const panel = document.getElementById("projectPanel");
+  panel.addEventListener("click", onProjectClick);
+  panel.addEventListener("change", onPreferenceChange);
 }
 
 function render() {
@@ -519,12 +827,11 @@ function render() {
     return;
   }
   const blocked = d.ordinary_usage_allowed === false;
-  const pUsed = percent(d.primary_window?.used_percent);
-  const sUsed = percent(d.secondary_window?.used_percent);
-  const unknown = d.ordinary_usage_allowed == null && pUsed == null && sUsed == null;
-  const high = pUsed >= 85 || sUsed >= 85;
+  const remaining = [d.primary_window, d.secondary_window].map(win => percent(win?.remaining_percent));
+  const unknown = d.ordinary_usage_allowed == null && remaining.every(rem => rem == null);
+  const high = remaining.some(rem => rem != null && rem <= 15);
   const statusCls = unknown ? "" : blocked ? "err" : high ? "warn" : "ok";
-  const statusText = unknown ? "状态未知" : blocked ? "已触发限流" : high ? "额度接近上限" : "额度充足";
+  const statusText = unknown ? "状态未知" : blocked ? "已触发限流" : high ? "剩余额度偏低" : "额度充足";
   const plan = d.plan_type || d.account_type || "codex";
   const updatedTime = d.fetched_at_epoch
     ? new Date(d.fetched_at_epoch * 1000).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })
@@ -546,14 +853,15 @@ function render() {
     const items = d.extra_limits.map((lim) => {
       const name = lim.limit_name || lim.model_slug || lim.limit_id || "独立模型配额";
       const win = lim.primary_window ?? lim.secondary_window;
-      const u = percent(win?.used_percent);
-      const cls = levelClass(u, false);
+      const used = percent(win?.used_percent);
+      const rem = percent(win?.remaining_percent);
+      const cls = levelClass(rem, false);
       return `<div class="session-item">
         <div class="session-main">
           <div class="session-title">${esc(name)}</div>
-          <div class="session-sub">${esc(fmtCountdown(win?.resets_at))}</div>
+          <div class="session-sub"><span data-countdown="${esc(win?.resets_at ?? "")}">${esc(fmtCountdown(win?.resets_at))}</span> · 已用 ${fmtPercent(used)}</div>
         </div>
-        <span class="badge ${cls}">已用 ${fmtPercent(u)}</span>
+        <span class="badge ${cls}">剩余 ${fmtPercent(rem)}</span>
       </div>`;
     }).join("");
     extraHtml = `<div class="card"><div class="card-label">模型专项配额</div><div class="sessions">${items}</div></div>`;
@@ -592,20 +900,8 @@ function render() {
       </div>`;
   }
 
-  let sessionsHtml = "";
-  if (Array.isArray(d.recent_sessions) && d.recent_sessions.length > 0) {
-    const rows = d.recent_sessions.slice(0, 5).map((s) => `
-      <div class="session-item">
-        <div class="session-main">
-          <div class="session-title">${esc(s.title || s.session_id)}</div>
-          <div class="session-sub">${esc(s.project)} · ${esc(s.turns ?? "—")} 轮 · ${s.read_only ? "只读" : "可写"}</div>
-        </div>
-        <span class="badge ${s.locked ? "warn" : ""}">${s.locked ? "执行中" : esc((s.updated_utc || "").slice(5, 16) || "就绪")}</span>
-      </div>`).join("");
-    sessionsHtml = `<div class="card"><div class="card-label">最近本机 Codex 协作会话</div><div class="sessions">${rows}</div></div>`;
-  }
-
-  root.innerHTML = `
+  if (!document.getElementById("quotaSummary")) mountDashboard();
+  document.getElementById("quotaSummary").innerHTML = `
     <div class="header">
       <div class="brand">
         <span class="title">GPT / Codex 实时额度</span>
@@ -627,8 +923,8 @@ function render() {
     </div>
     ${extraHtml}
     ${usageHtml}
-    ${sessionsHtml}
   `;
+  renderProjects();
 
   const refreshBtn = document.getElementById("refreshBtn");
   if (refreshBtn) refreshBtn.addEventListener("click", () => refreshNow());
@@ -645,7 +941,7 @@ function render() {
       try {
         await app.sendMessage({
           role: "user",
-          content: [{ type: "text", text: `当前 GPT 额度较高（${d.summary_line || ""}），后续非核心子任务请优先使用 gpt-6.2-sol 或调低 reasoning_effort。` }],
+          content: [{ type: "text", text: `当前 GPT 剩余额度偏低（${d.summary_line || ""}），后续非核心子任务请优先使用 gpt-6.2-sol 或调低 reasoning_effort。` }],
         });
       } catch {}
     });
@@ -666,11 +962,12 @@ function applyHost(ctx) {
   }
 }
 
-const app = new App({ name: "CodexQuotaMonitor", version: "0.4.0" }, {});
+const app = new App({ name: "CodexQuotaMonitor", version: "0.5.0" }, {});
 
 function applyResult(result, id) {
   const data = unwrapResult(result);
-  if (!data) return;
+  if (!data || typeof data !== "object" ||
+      !("primary_window" in data || "summary_line" in data || "plan_type" in data || "project_groups" in data)) return;
   const previous = state.data?.fetched_at_epoch;
   const incoming = data.fetched_at_epoch;
   const dated = Number.isFinite(previous) && Number.isFinite(incoming);
@@ -678,6 +975,15 @@ function applyResult(result, id) {
   if (id < appliedSequence && (!dated || incoming === previous)) return;
   appliedSequence = Math.max(appliedSequence, id);
   state.data = data;
+  state.groups = projectGroups(data);
+  state.models = Array.isArray(data.available_models) ? data.available_models : [];
+  state.groups.forEach((group, index) => {
+    const key = groupKey(group);
+    if (!state.expandedProjects.has(key)) state.expandedProjects.set(key, state.groups.length <= 2 || index === 0);
+  });
+  for (const [sessionId, edit] of state.preferences) {
+    if (!edit.saving && id > edit.after) state.preferences.delete(sessionId);
+  }
   state.awaitingInitial = false;
   state.error = "";
 }
@@ -694,7 +1000,6 @@ app.ontoolinput = (input) => {
   state.includeUsage = input?.arguments?.include_usage ?? true;
   state.refreshId = 0;
   state.awaitingInitial = true;
-  state.data = null;
   state.error = "";
   scheduleFallback();
   render();
