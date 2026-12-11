@@ -655,7 +655,7 @@ function updateGroup(node, group) {
   setMarkup(header, `<button type="button" class="project-toggle" data-action="project" aria-expanded="${open}"
         title="${esc(group.path)}"><span aria-hidden="true">${open ? "▼" : "▶"}</span>
       <span class="project-name">${esc(group.project)}</span>
-      <span class="badge">${esc(group.session_count ?? group.sessions.length)} 个会话</span>
+      <span class="badge">${esc(group.session_count ?? group.sessions.length)} 个会话${group.session_count > group.sessions.length ? `（本次显示 ${group.sessions.length}）` : ""}</span>
       <span class="badge">${group.managed_by_worker ? "协作" : "桌面"}</span>
       <span class="badge ${group.locked ? "warn" : ""}">${group.locked ? "执行中" : "空闲"}</span></button>
     <button type="button" data-action="open-project"${!state.canRefresh || !group.path ? " disabled" : ""}>↗ 打开项目</button>`);
@@ -935,7 +935,7 @@ function applyHost(ctx) {
   }
 }
 
-const app = new App({ name: "CodexQuotaMonitor", version: "0.5.0" }, {});
+const app = new App({ name: "CodexQuotaMonitor", version: "0.5.1" }, {});
 
 function applyResult(result, id) {
   const data = unwrapResult(result);

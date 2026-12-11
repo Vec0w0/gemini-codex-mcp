@@ -255,12 +255,14 @@ def desktop_rows(db, query, params=()):
     return []
 
 
-def desktop_threads(db, session_ids=None):
+def desktop_threads(db, session_ids=None, *, index_only=False):
     columns = {row["name"] for row in desktop_rows(db, "PRAGMA table_info(threads)")}
     if "id" not in columns:
         return []
     fields = [key for key in ("id", "project_id", "name", "title", "cwd", "rollout_path", "model", "reasoning_effort", "tokens_used",
                               "updated_at_ms", "updated_at", "forked_from_id") if key in columns]
+    if index_only:
+        fields = [key for key in fields if key in ("id", "project_id", "cwd", "updated_at_ms", "updated_at")]
     query = "SELECT " + ", ".join(fields) + " FROM threads"
     if session_ids is not None:
         if not session_ids:
@@ -274,8 +276,8 @@ def desktop_threads(db, session_ids=None):
         updated = "COALESCE(NULLIF(updated_at_ms, 0), updated_at * 1000)"
     else:
         updated = next((key for key in ("updated_at_ms", "updated_at") if key in columns), "id")
-    return desktop_rows(db, query + f" WHERE {archived}=0 AND ({source}='vscode' OR {pinned}!=0)"
-                                    f" ORDER BY {updated} DESC, id LIMIT 500")
+    query += f" WHERE {archived}=0 AND ({source}='vscode' OR {pinned}!=0)"
+    return desktop_rows(db, query if index_only else query + f" ORDER BY {updated} DESC, id LIMIT 500")
 
 
 def desktop_thread(uid):
@@ -1104,7 +1106,7 @@ def dashboard_group(name, root, *, desktop_id=None, position=None):
         "path": str(root) if root else "", "desktop_position": position,
         "desktop_project_url": desktop_project_url(root) if root else "",
         "managed_by_worker": False, "locked": is_locked(root) if root else False,
-        "latest_updated_utc": "", "sessions": [],
+        "latest_updated_utc": "", "session_count": 0, "sessions": [],
     }
 
 
@@ -1171,14 +1173,32 @@ def dashboard_sessions():
     with desktop_reader() as desktop:
         visible = desktop_threads(desktop)
         threads = {row["id"]: row for row in visible}
+        detail_ids = set(threads)
+        if len(visible) == 500:
+            for row in desktop_threads(desktop, index_only=True):
+                threads.setdefault(row["id"], row)
         by_id, by_path = desktop_project_groups(desktop)
-        workers, prefs = [], {}
+        workers, older, prefs = [], {}, {}
         with suppress(sqlite3.Error, OSError), session_reader() as db:
             workers = recent_worker_rows(db, 60)
             worker_ids = {row["session_id"] for row in workers}
-            prefs = session_preferences(db, worker_ids | threads.keys())
+            detail_ids.update(worker_ids)
+            prefs = session_preferences(db, detail_ids)
+            if len(workers) == 60:
+                columns = {r["name"] for r in db.execute("PRAGMA table_info(sessions)")}
+                fields = [k for k in ("session_id", "project", "registered_root", "workdir", "updated_utc", "created_utc")
+                          if k in columns]
+                older = {r["session_id"]: dict(r) for r in db.execute("SELECT " + ", ".join(fields) + " FROM sessions")
+                         if r["session_id"] not in worker_ids}
+                overlap = list(older.keys() & detail_ids)
+                if overlap:
+                    marks = ",".join("?" for _ in overlap)
+                    workers.extend(dict(r) for r in db.execute(f"SELECT * FROM sessions WHERE session_id IN ({marks})", overlap))
+                missing = list(older.keys() - threads.keys())
+                for start in range(0, len(missing), 500):
+                    threads.update((r["id"], r) for r in desktop_threads(desktop, missing[start:start+500], index_only=True))
             # Also enrich known worker sessions whose Desktop source is not visible in the panel.
-            threads.update((row["id"], row) for row in desktop_threads(desktop, worker_ids - threads.keys()))
+            threads.update((row["id"], row) for row in desktop_threads(desktop, worker_ids - {r["id"] for r in visible}))
 
     assignments = desktop_assignments(by_id, by_path)
     groups = list(by_id.values())
@@ -1200,15 +1220,18 @@ def dashboard_sessions():
 
     recent = recent_sessions(workers)
     local = {row["session_id"]: (row, summary) for row, summary in zip(workers, recent)}
+    for uid, row in older.items():
+        local.setdefault(uid, (row, {}))
     # Worker workdirs also identify their project for other Desktop threads in the same tree.
     for uid in dict.fromkeys((*local, *threads)):
         row, summary = local.get(uid, ({}, {}))
         thread = threads.get(uid, {})
         pid = thread.get("project_id")
         group = by_id.get(pid) or assignments.get(uid)
-        directory = desktop_path(summary.get("workdir") or thread.get("cwd"))
+        directory = desktop_path(row.get("workdir") or thread.get("cwd"))
         if row:
             root = desktop_path(row.get("registered_root")) or PROJECTS / row["project"]
+            directory = directory or root
             group = group or group_for_root(row["project"], root)
             by_path.setdefault(os.path.normcase(str(directory)), group)
         elif not group:
@@ -1219,6 +1242,12 @@ def dashboard_sessions():
         if pid:
             by_id.setdefault(pid, group)
         directory = directory or desktop_path(group["path"])
+        group["session_count"] += 1
+        group["managed_by_worker"] |= bool(row)
+        updated = max(row.get("updated_utc") or row.get("created_utc") or "", desktop_updated_utc(thread), key=activity_order)
+        group["latest_updated_utc"] = max(group["latest_updated_utc"], updated, key=activity_order)
+        if uid not in detail_ids:
+            continue
         title = desktop_title(thread) or summary.get("title", "")
         if summary:
             summary["title"] = title
@@ -1227,18 +1256,15 @@ def dashboard_sessions():
             "session_id": uid, "project": group["project"], "title": title, "workdir": str(directory) if directory else "",
             "managed_by_worker": bool(row), "read_only": summary.get("read_only"), "turns": summary.get("turns"),
             "locked": summary["locked"] if row else bool(directory and is_locked(directory)),
-            "updated_utc": max(summary.get("updated_utc") or "", desktop_updated_utc(thread), key=activity_order),
+            "updated_utc": updated,
             "model": model or thread.get("model"), "reasoning_effort": effort or thread.get("reasoning_effort"),
             "tokens_used": thread.get("tokens_used"), "forked_from": row.get("forked_from") or thread.get("forked_from_id") or None,
             **context_metrics(thread.get("rollout_path")), **desktop_links(directory, uid),
         }
         group["sessions"].append(session)
-        group["managed_by_worker"] |= bool(row)
         group["locked"] |= session["locked"]
-        group["latest_updated_utc"] = max(group["latest_updated_utc"], session["updated_utc"], key=activity_order)
     for group in groups:
         group["sessions"].sort(key=lambda s: activity_order(s["updated_utc"]), reverse=True)
-        group["session_count"] = len(group["sessions"])
     positioned = [g for g in groups if g["desktop_position"] is not None]
     remaining = sorted((g for g in groups if g["desktop_position"] is None),
                        key=lambda g: activity_order(g["latest_updated_utc"]), reverse=True)
@@ -1267,7 +1293,7 @@ async def quota_data(include_usage):
         with suppress(Exception):
             data["available_models"] = await list_models(include_hidden=False)
         with suppress(sqlite3.Error, OSError):
-            data["recent_sessions"], data["project_groups"] = dashboard_sessions()
+            data["recent_sessions"], data["project_groups"] = await asyncio.to_thread(dashboard_sessions)
     return data
 
 
@@ -1312,6 +1338,10 @@ def known_project_path(target):
                 if owned_worktree(base, target.name, common) == target:
                     return True
     with desktop_reader() as db:
+        by_id, by_path = desktop_project_groups(db)
+        desktop_assignments(by_id, by_path)
+        if any(desktop_path(group["path"]) == target for group in by_id.values()):
+            return True
         for query in ("SELECT DISTINCT path FROM project_roots", "SELECT DISTINCT cwd AS path FROM threads"):
             if any(desktop_path(row["path"]) == target for row in desktop_rows(db, query)):
                 return True
@@ -1343,17 +1373,33 @@ async def get_session_context(session_id: str, max_turns: int = 10) -> dict[str,
     with session_reader() as db:
         local = local_session(db, uid)
     desktop = desktop_thread(uid)
-    total_turns = local.get("turns")
+    total_turns = None
     thread = {}
-    if total_turns is None or not desktop:
+    if not desktop:
         try:
-            result = await _control.request("thread/read", {"threadId": uid, "includeTurns": total_turns is None})
+            result = await _control.request("thread/read", {"threadId": uid, "includeTurns": False})
             thread = result["thread"]
-            if total_turns is None and isinstance(thread.get("turns"), list):
-                total_turns = len(thread["turns"])
         except (RpcError, OSError, EOFError, ValueError):
             if not desktop and "project" not in local:
                 raise
+
+    async def count_turns(conn):
+        count, cursor, seen = 0, None, set()
+        while True:
+            page = await conn.request("thread/turns/list", {"threadId": uid, "itemsView": "notLoaded",
+                                                           "limit": 100, "cursor": cursor})
+            if not isinstance(page.get("data"), list):
+                return None
+            count += len(page["data"])
+            cursor = page.get("nextCursor")
+            if cursor is None:
+                return count
+            if cursor in seen:
+                return None
+            seen.add(cursor)
+
+    with suppress(RpcError, OSError, EOFError, ValueError):
+        total_turns = await _control.query(count_turns)
     directory = desktop_path(desktop.get("cwd") or thread.get("cwd") or local.get("workdir"))
     if directory is None and local.get("project"):
         directory = Path(local.get("registered_root") or PROJECTS / local["project"])
