@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack, asynccontextmanager, closing, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, closing, contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -13,6 +13,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -95,7 +96,7 @@ def check_plugin_bundle():
     node = shutil.which("node")
     if not node:
         raise RuntimeError("离线面板交互测试需要 Node.js。")
-    result = subprocess.run([node, "-e", PANEL_VM], input=script, capture_output=True, encoding="utf-8", timeout=20)
+    result = subprocess.run([node, "-e", PANEL_VM, manifest["version"]], input=script, capture_output=True, encoding="utf-8", timeout=20)
     assert result.returncode == 0, result.stderr
     passed("v0.5.1 manifest, suggested prompt, rules, skill and README tool inventory")
     passed("Node VM Gemini Codex MCP title, empty projects, desktop/activity sorting, inline context meters, Desktop links, model/effort and 45s refresh")
@@ -225,7 +226,7 @@ const snapshot = { fetched_at_epoch: 100, plan_type: "plus", ordinary_usage_allo
   project_groups: [group("A", true, 10, "2026-12-01T01:00:00Z", [session, ...otherSessions]),
     group("C", true, null, "2026-12-01 20:00:00", []), group("B", false, 0, "", [])] };
 class FakeApp {
-  constructor() { app = this; }
+  constructor(info) { assert.equal(info.version, process.argv[1]); app = this; }
   async connect() {}
   getHostCapabilities() { return { message: true, serverTools: true }; }
   getHostContext() { return { theme: "dark" }; }
@@ -419,7 +420,7 @@ def desktop_fixture(temp):
                 tokens_used INTEGER, name TEXT, rollout_path TEXT);
             INSERT INTO projects VALUES ('desktop', 'project', 7), ('empty', 'Empty Desktop', 0);
         """)
-        db.executemany("INSERT INTO project_roots VALUES (?,?)", [("desktop", cwd), ("empty", str(temp / "empty"))])
+        db.execute("INSERT INTO project_roots VALUES ('desktop', ?)", (cwd,))
         db.executemany("INSERT INTO threads VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", [
             (DESKTOP_ID, "desktop", "private-first-prompt " * 100, cwd, "vscode", None, 0, 1800000002,
              "desktop-model", "high", 5971414, " Desktop\n chat ", str(rollout)),
@@ -435,6 +436,9 @@ def desktop_fixture(temp):
     gs = {"app-server-project-id-by-legacy-project-id-by-host": {"local": {"legacy-id": "desktop"}},
           "local-projects": {"legacy-root": {"name": "historical", "rootPaths": [str(project).swapcase()]}},
           "thread-project-assignments": {PINNED_ID: {"projectId": "legacy-id"}, WORKTREE_ID: {"projectId": "legacy-root"}}}
+    (temp / "empty").mkdir()
+    gs["local-projects"]["restored"] = {"rootPaths": [str(temp / "empty")]}
+    gs["app-server-project-id-by-legacy-project-id-by-host"]["local"]["restored"] = "empty"
     (temp / ".codex-global-state.json").write_text(json.dumps(gs), encoding="utf-8")
     turns = [{"id": "one", "items": [
         {"type": "userMessage", "content": [{"type": "text", "text": "private-user-body"}]},
@@ -712,8 +716,14 @@ while True:
         history_file(thread).write_text(json.dumps(inherited), encoding="utf-8")
         send(id=req["id"], result={"thread": {"id": thread}})
     elif method == "thread/read":
-        assert type(p["includeTurns"]) is bool
-        send(id=req["id"], result={"thread": {"id": p["threadId"], "turns": history(p["threadId"]) if p["includeTurns"] else []}})
+        assert p["includeTurns"] is False
+        send(id=req["id"], result={"thread": {"id": p["threadId"], "turns": []}})
+    elif method == "thread/turns/list":
+        assert p["itemsView"] == "notLoaded" and p["limit"] > 0
+        records = history(p["threadId"])
+        start = int(p["cursor"] or 0)
+        send(id=req["id"], result={"data": [{"id": t["id"]} for t in records[start:start+1]],
+                                   "nextCursor": str(start+1) if start+1 < len(records) else None})
     elif method == "thread/name/set":
         db = Path(os.environ["CODEX_WORKER_STATE_DIR"]) / "sessions.sqlite3"
         with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as conn:
@@ -852,7 +862,38 @@ def fixture_repo(directory):
     fixture_git(directory, "read-tree", "-u", "-m", "HEAD")
 
 
+def check_dashboard_limits(w, temp):
+    root, tree = str(temp / "registered"), str(temp / "worktrees/old")
+    with closing(sqlite3.connect(":memory:")) as desktop, closing(sqlite3.connect(":memory:")) as local:
+        desktop.row_factory = local.row_factory = sqlite3.Row
+        desktop.executescript("""
+            CREATE TABLE projects(id, name, position);
+            INSERT INTO projects VALUES ('a','Active',0), ('b','Older',1);
+            CREATE TABLE project_roots(project_id, path);
+            CREATE TABLE threads(id, project_id, cwd, source, updated_at);
+        """)
+        desktop.execute("INSERT INTO project_roots VALUES ('a',?)", (root,))
+        desktop.executemany("INSERT INTO threads VALUES (?,?,?,?,?)", [
+            (str(i), 'b' if i == 0 else None if i == 500 else 'a', tree if i == 500 else root, 'vscode', i)
+            for i in range(501)])
+        local.execute("CREATE TABLE sessions(session_id,project,registered_root,workdir,created_utc,turns,read_only)")
+        local.execute("INSERT INTO sessions VALUES ('500','Active',?,?,'2020',7,1)", (root, tree))
+        local.executemany("INSERT INTO sessions VALUES (?,'Active',?,?,'2025',1,0)",
+                          [(f"worker-{i}", root, root) for i in range(60)])
+        with patch.object(w, "desktop_reader", lambda: nullcontext(desktop)), \
+             patch.object(w, "session_reader", lambda: nullcontext(local)), \
+             patch.object(w, "desktop_db_path", return_value=None), patch.object(w, "list_projects", return_value=[]):
+            recent, (active, older) = w.dashboard_sessions()
+        assert len(recent) == 5 and all(s["session_id"] != "500" for s in recent)
+        assert active["session_count"] == len(active["sessions"]) == 560
+        old = next(s for s in active["sessions"] if s["session_id"] == "500")
+        assert old["managed_by_worker"] and old["read_only"] and old["turns"] == 7 and old["workdir"] == tree
+        assert older["session_count"] == 1 and not older["sessions"]
+    passed("61st worker session retains ownership and permissions; 501st desktop session counted beyond detail limit")
+
+
 async def check_dashboard(w, temp, quota):
+    check_dashboard_limits(w, temp)
     project = temp / "Desktop 项目"
     fixture = temp / "state_5.sqlite"
     before = fixture.read_bytes()
@@ -892,7 +933,14 @@ async def check_dashboard(w, temp, quota):
         assert tuple(db.execute("SELECT model, reasoning_effort FROM session_prefs WHERE session_id=?",
                                 (DESKTOP_ID,)).fetchone()) == ("selected", "")
         assert db.execute("SELECT 1 FROM sessions WHERE session_id=?", (DESKTOP_ID,)).fetchone() is None
-    refreshed = await w.app_refresh_quota()
+    event_thread = threading.get_ident()
+    dashboard = w.dashboard_sessions
+    def checked_dashboard():
+        assert threading.get_ident() != event_thread
+        return dashboard()
+
+    with patch.object(w, "dashboard_sessions", checked_dashboard):
+        refreshed = await w.app_refresh_quota()
     updated = next(s for g in refreshed["project_groups"] for s in g["sessions"] if s["session_id"] == DESKTOP_ID)
     assert updated["model"] == "selected" and updated["reasoning_effort"] == "high"
     with patch.dict(os.environ, CODEX_WORKER_DESKTOP_DB="none"):
@@ -933,7 +981,8 @@ async def check_dashboard(w, temp, quota):
         result = w.app_open_in_codex(session_id=DESKTOP_ID.upper())
         assert result == {"opened": True, "url": ctx["desktop_chat_url"]}
         opener.assert_called_once_with(ctx["desktop_chat_url"])
-        for target in (project, w.PROJECTS / "Straße"):
+        assert empty["path"] == str(temp / "empty")
+        for target in (project, w.PROJECTS / "Straße", Path(empty["path"])):
             result = w.app_open_in_codex(project_path=str(target))
             assert result["opened"] and parse_qs(urlsplit(result["url"]).query) == {"path": [str(target)]}
             assert result["url"].startswith("codex://new?path=")
@@ -945,7 +994,7 @@ async def check_dashboard(w, temp, quota):
                 pass
             else:
                 raise AssertionError(f"invalid protocol target accepted: {args}")
-        assert opener.call_count == 3
+        assert opener.call_count == 4
     passed("Desktop protocol URL dispatch and unknown target rejection")
 
 
@@ -1279,6 +1328,7 @@ async def check_turns(w, temp, manage):
                 instructions = [part["text"] for turn in history[-len(expected):] for item in turn["items"]
                                 if item["type"] == "userMessage" for part in item["content"] if part["type"] == "text"]
                 assert instructions == expected
+                assert (await w.get_session_context(sid))["total_turns"] == len(history)
             await w.aclose_control()
             passed("explicit fork inherits conversation history, changes permissions/model/effort and creates a same-project worktree")
 
