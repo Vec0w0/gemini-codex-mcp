@@ -3,7 +3,7 @@ name: codex-collab
 description: 在 Antigravity 中用本机 Codex 派单、续接或分叉会话、查询剩余额度与上下文窗口占用率、切换模型、并行处理 Git 工作树或发起独立代码审查时使用。
 ---
 
-# 与本机 Codex 协作（v0.5.1）
+# 与本机 Codex 协作（v0.5.2）
 
 1. 先用 `list_projects()` 确认项目短名、路径与执行锁，用 `list_sessions(project=...)` 找原会话，再用 `get_quota(include_usage=False)` 查普通额度和重置时间。用户要看 Gemini Codex MCP 面板时调用 `open_codex_quota()`。
 2. 结合任务难度和剩余额度选择模型。用 `list_models()` 读取模型 ID、默认档位及 `supported_reasoning_efforts`。worker 接受 `minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`ultra`，从所选模型支持的档位中指定 `reasoning_effort`。剩余额度偏低时，优先把低成本档位用于非核心子任务。`set_session_model(session_id, model=..., reasoning_effort=...)` 保存会话偏好，省略的项沿用原值，空字符串清空该项。续接与分叉默认采用已保存的偏好。
@@ -18,6 +18,8 @@ description: 在 Antigravity 中用本机 Codex 派单、续接或分叉会话�
 用 `get_session_context(session_id)` 查询窗口占用率 `context_used_percent`、已用 Token 数 `context_used_tokens` 和窗口容量 `context_window_tokens`。结果附带会话元数据和桌面链接，对话正文不在返回结果中。`tokens_used` 是累计消耗。占用率为 `null` 时报告未知。
 
 ## 交互面板与工具可见性
+
+用户询问面板外观时，引导其在顶部「外观」中选择「完整光效」「专注编码」或「静默省电」。调整外观不影响额度刷新和会话偏好。
 
 Gemini Codex MCP 面板的桌面项目与 Codex Desktop 侧栏 1:1 对齐，包括空项目。默认按 `projects.position` 排列，worker 独有项目按最近活跃时间列在其后。可切换「最近活跃」或筛选「仅协作项目」。工作树会话缺少 `project_id` 时，按 `.codex-global-state.json` 的分配记录匹配项目 ID 或根路径。会话标题优先使用 `threads.name`。
 

@@ -1,23 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
-  <defs>
-    <linearGradient id="bg" x1="28" y1="28" x2="228" y2="228" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1E293B"/>
-      <stop offset="100%" stop-color="#0F172A"/>
-    </linearGradient>
-    <linearGradient id="accent" x1="48" y1="48" x2="208" y2="208" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="50%" stop-color="#818CF8"/>
-      <stop offset="100%" stop-color="#34D399"/>
-    </linearGradient>
-  </defs>
-  <!-- 11% outer safe margin (28..228) -->
-  <rect x="28" y="28" width="200" height="200" rx="44" fill="url(#bg)" stroke="url(#accent)" stroke-width="8"/>
-  <!-- Codex terminal chevron & prompt bar -->
-  <path d="M74 106L106 134L74 162" stroke="#34D399" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
-  <line x1="120" y1="162" x2="164" y2="162" stroke="#E2E8F0" stroke-width="14" stroke-linecap="round"/>
-  <!-- Gemini commander four-point spark -->
-  <path d="M174 62C174 80 182 88 200 88C182 88 174 96 174 114C174 96 166 88 148 88C166 88 174 80 174 62Z" fill="url(#accent)"/>
-  <!-- Quota gauge arc indicator -->
-  <path d="M72 192H184" stroke="#334155" stroke-width="10" stroke-linecap="round"/>
-  <path d="M72 192H148" stroke="url(#accent)" stroke-width="10" stroke-linecap="round"/>
+  <rect x="2" y="2" width="252" height="252" rx="61" fill="#11151F" stroke="#2A364E" stroke-width="4"/>
+  <path fill="#DFEBFD" d="M29 181 112 43Q119 31 130 33L126 93 88 151 93 207H45Q19 207 29 181Z"/>
+  <path fill="#FFFFFF" d="M29 181 69 115 93 207H45Q19 207 29 181Z"/>
+  <path fill="#9DAEC9" d="M69 115 87 131 80 155Z"/>
+  <path fill="#448DF9" d="M130 33Q139 33 145 44L226 180Q237 201 214 207H176L121 131Z"/>
+  <path fill="#705BBD" d="M121 131 166 79 186 113Z"/>
+  <path fill="#F55542" d="M121 131 186 113 226 180Z"/>
+  <path fill="#FFBB00" d="M121 131 226 180Q237 201 214 207H176Z"/>
 </svg>

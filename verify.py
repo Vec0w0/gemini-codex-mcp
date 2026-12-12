@@ -76,7 +76,7 @@ def check_plugin_bundle():
     manifest = json.loads((HERE / "plugin.json").read_text(encoding="utf-8"))
     allowed = {"name", "displayName", "description", "version", "logo", "repository", "suggestedPrompts",
                "author", "homepage", "disabled"}
-    assert set(manifest) <= allowed and manifest["name"] == "codex-worker" and manifest["version"] == "0.5.1"
+    assert set(manifest) <= allowed and manifest["name"] == "codex-worker" and manifest["version"] == "0.5.2"
     assert manifest["displayName"] == "Gemini Codex MCP"
     assert len(manifest["suggestedPrompts"]) == 3 and all(manifest["suggestedPrompts"])
     assert manifest["suggestedPrompts"][0] == "打开 Gemini Codex MCP 面板查看 GPT 剩余额度与各项目会话上下文占用率"
@@ -90,7 +90,7 @@ def check_plugin_bundle():
     assert skill.startswith("---\n") and "name: codex-collab" in skill and "review_changes" in skill
     readme = (HERE / "README.md").read_text(encoding="utf-8")
     for doc in (skill, readme):
-        assert "v0.5.1" in doc and all(name in doc for name in ALL_TOOLS)
+        assert f"v{manifest['version']}" in doc and all(name in doc for name in ALL_TOOLS)
     script = panel_script()
     assert "CodexQuotaMonitor" in script and "app_refresh_quota" in script
     node = shutil.which("node")
@@ -98,8 +98,8 @@ def check_plugin_bundle():
         raise RuntimeError("离线面板交互测试需要 Node.js。")
     result = subprocess.run([node, "-e", PANEL_VM, manifest["version"]], input=script, capture_output=True, encoding="utf-8", timeout=20)
     assert result.returncode == 0, result.stderr
-    passed("v0.5.1 manifest, suggested prompt, rules, skill and README tool inventory")
-    passed("Node VM Gemini Codex MCP title, empty projects, desktop/activity sorting, inline context meters, Desktop links, model/effort and 45s refresh")
+    passed(f"v{manifest['version']} manifest, suggested prompt, rules, skill and README tool inventory")
+    passed("Node VM Gemini Codex MCP title, appearance defaults and migration, empty projects, desktop/activity sorting, inline context meters, Desktop links, model/effort and 45s refresh")
     return script
 
 
@@ -246,6 +246,15 @@ function timer(fn, ms) { timers.set(++tick, {fn, ms}); return tick; }
 const ctx = vm.createContext({ document, App: FakeApp, applyDocumentTheme() {}, applyHostFonts() {}, applyHostStyleVariables() {},
   setInterval: timer, setTimeout: timer, clearInterval: id => timers.delete(id), clearTimeout: id => timers.delete(id) });
 new vm.Script(fs.readFileSync(0, "utf8"), { filename: "quota-panel.js" }).runInContext(ctx);
+// The host may block local storage or carry over the previous numeric sliders.
+const defaults = {theme: 0, glow: 2, digits: 2, shine: 2, motion: 2};
+assert.deepEqual({...ctx.loadPrismSettings("appearance")}, defaults);
+ctx.localStorage = { getItem: key => key.endsWith(".v1")
+  ? JSON.stringify({ glow: 0, digits: 48, shine: 100, motion: false }) : null };
+assert.deepEqual({...ctx.loadPrismSettings("appearance")}, {theme: 0, glow: 0, digits: 2, shine: 3, motion: 0});
+assert.deepEqual({...ctx.prismSettings({glow: -1, digits: 9, motion: "fast"})}, defaults);
+delete ctx.localStorage;
+
 const flush = () => new Promise(resolve => setImmediate(resolve));
 async function fireTimer(ms) {
   const task = [...timers.values()].findLast(timer => timer.ms === ms);

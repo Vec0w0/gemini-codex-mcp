@@ -1,6 +1,6 @@
 # 在 Antigravity 里让 Gemini 指挥 Codex
 
-**Gemini Codex MCP v0.5.1** 把本机 Codex CLI 和 Desktop 接入 Antigravity。先在本目录运行 `.\install.ps1` 并重载 Antigravity，再在 Gemini 对话框里描述任务。
+**Gemini Codex MCP v0.5.2** 把本机 Codex CLI 和 Desktop 接入 Antigravity。先在本目录运行 `.\install.ps1` 并重载 Antigravity，再在 Gemini 对话框里描述任务。
 
 > 新建项目「记账小工具」。你负责方案和验收，用 codex_worker 把实现交给 Codex。先做一个支持录入和合计的本地页面，做完告诉我文件在哪、验证了什么。
 
@@ -52,6 +52,8 @@ Gemini 负责拆任务和验收。工具通过本地标准输入输出启动 Cod
 | `app_set_session_model(session_id, model=None, reasoning_effort=None)` | 保存行内选择的模型与推理档位，与模型侧偏好工具共用实现。 |
 
 ## Gemini Codex MCP 面板
+
+点击面板顶部的「外观」，可选择「完整光效」「专注编码」或「静默省电」，也可单独设置主题、底部光晕、数字矩阵、卡片白光和动效节奏。设置页顶部会实时预览效果。宿主允许本地存储时，面板会记住你的选择。系统开启「减少动态效果」时，面板会暂停动画。
 
 右侧面板和内联卡片共用 MCP App 资源 `ui://codex-worker/quota.html`。主、次窗口的大字和进度条都显示剩余百分比，模型专项配额同样以剩余为主。旁边可看已用百分比和重置倒计时。剩余 15% 及以下标红，超过 15% 至 35% 标为琥珀色，未知数值显示为「—」。
 
